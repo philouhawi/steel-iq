@@ -11,6 +11,12 @@ __pycache__/
 # Ignore ruff cache
 .ruff_cache/
 
+# Ignore mypy cache
+.mypy_cache/
+
+# Ignore pytest cache
+.pytest_cache/
+
 # PyCharm
 .idea/
 
