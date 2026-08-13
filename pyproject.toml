@@ -48,6 +48,7 @@ dependencies = [
     "httpx",
     "tqdm",
     "dask[array,distributed]>=2025.5.0",
+    "gurobipy>=13.0.2",
 ]
 [build-system]
 requires = ["hatchling"]
