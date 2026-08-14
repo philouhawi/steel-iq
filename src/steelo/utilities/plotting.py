@@ -3201,7 +3201,15 @@ def _prepare_cost_curve_dataframe(
                 }
             )
 
-        df = pd.DataFrame(collapsed_rows)
+        # Explicit `columns=` matters when `collapsed_rows` is empty (e.g. every furnace
+        # group in this product/year slice had non-positive cost/capacity and was
+        # filtered out above): `pd.DataFrame([])` would otherwise have NO columns at
+        # all, and the `df["capacity"]` access below would raise KeyError instead of
+        # this function returning its documented empty-with-columns result.
+        df = pd.DataFrame(collapsed_rows, columns=["furnace_group_id", aggregation, "capacity", "production_cost"])
+
+    if df.empty:
+        return pd.DataFrame(columns=["production_cost", aggregation, "capacity", "clearing_capacity"])
 
     df["capacity"] = df["capacity"] * capacity_limit
     df = df[df["capacity"] > 0]

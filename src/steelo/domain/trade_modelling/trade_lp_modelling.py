@@ -406,8 +406,9 @@ class TradeLPModel:
         self._external_distance_function = distance_function
         self._pc_by_name: dict[str, ProcessCenter] | None = None
 
-        # Solver options for performance tuning (OPT-4)
-        # Default to IPM - equivalent runtime to Simplex but uses ~5GB less memory
+        # HiGHS-specific solver options (OPT-4), kept for backward compatibility with callers/tests
+        # that still pass this kwarg. solve_lp_model() now uses Gurobi and ignores these keys,
+        # letting Gurobi use its own default tuning.
         self.solver_options: dict[str, Any] = {
             "solver": "ipm",
             "presolve": "on",
@@ -1723,9 +1724,9 @@ class TradeLPModel:
         self.add_objective_function_to_lp()
 
     def solve_lp_model(self):
-        """Solve the LP optimization problem using HiGHS solver.
+        """Solve the LP optimization problem using the Gurobi solver.
 
-        Solves the built LP model using configurable solver options with warm-start support.
+        Solves the built LP model using Gurobi's default tuning, with warm-start support.
         Returns solver results including termination condition and solution status.
 
         Returns:
@@ -1734,43 +1735,36 @@ class TradeLPModel:
                 - solver.termination_condition: Why solver stopped (optimal, infeasible, etc.)
 
         Notes:
-            - Uses solver_options for configuration (default: IPM for memory efficiency)
-            - Supports warm-starting from previous_solution (simplex only)
+            - Uses Gurobi's own default presolve/method/crossover tuning (solver_options is unused here)
+            - Supports warm-starting from previous_solution
             - Random seed from SimulationConfig.random_seed for reproducibility
             - Does not automatically load solution (call extract_solution() after)
             - Logs detailed diagnostics if model is infeasible
         """
         logger = logging.getLogger(f"{__name__}.solve_lp_model")
         start_time = time.time()
-        solver = pyo.SolverFactory("appsi_highs")
-        solver.options["random_seed"] = self.random_seed
+        solver = pyo.SolverFactory("appsi_gurobi")
+        solver.options["Seed"] = self.random_seed
 
-        # Use configurable solver options for performance tuning (OPT-4)
-        solver.options.update(self.solver_options)
         solver.config.load_solution = False  # Don't try to load infeasible solution
 
         # Warm-start from previous year's solution if available (OPT-2)
-        # NOTE: HiGHS Appsi only supports warm starts for simplex solver, not IPM
         warm_start_enabled = False
-        solver_type = self.solver_options.get("solver", "ipm")
         n_vars = self.lp_model.nvariables()
 
         if hasattr(self, "previous_solution") and self.previous_solution is not None:
-            if solver_type == "simplex":
-                warm_start_count = 0
-                for (from_pc, to_pc, comm), value in self.previous_solution.items():
-                    # Only set values for variables that exist in this year's model
-                    if (from_pc, to_pc, comm) in self.lp_model.allocation_variables:
-                        self.lp_model.allocation_variables[(from_pc, to_pc, comm)].set_value(value)
-                        warm_start_count += 1
-                if warm_start_count > 0:
-                    warm_start_enabled = True
-                    logger.info(
-                        f"operation=warm_start variables_initialized={warm_start_count} "
-                        f"coverage={(warm_start_count / n_vars) * 100:.1f}%"
-                    )
-            elif solver_type == "ipm":
-                logger.info("operation=warm_start status=skipped reason='IPM solver does not support warm starts'")
+            warm_start_count = 0
+            for (from_pc, to_pc, comm), value in self.previous_solution.items():
+                # Only set values for variables that exist in this year's model
+                if (from_pc, to_pc, comm) in self.lp_model.allocation_variables:
+                    self.lp_model.allocation_variables[(from_pc, to_pc, comm)].set_value(value)
+                    warm_start_count += 1
+            if warm_start_count > 0:
+                warm_start_enabled = True
+                logger.info(
+                    f"operation=warm_start variables_initialized={warm_start_count} "
+                    f"coverage={(warm_start_count / n_vars) * 100:.1f}%"
+                )
 
         result = solver.solve(self.lp_model, load_solutions=False, warmstart=warm_start_enabled)
         elapsed = time.time() - start_time

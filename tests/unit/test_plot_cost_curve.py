@@ -224,3 +224,74 @@ def test_market_clearing_uses_last_price_when_supply_insufficient():
     assert pytest.approx(total_capacity) == 70.0
     assert pytest.approx(demand_line_x) == 70.0
     assert pytest.approx(clearing_cost) == 220.0 + 200.0
+
+
+def test_prepare_cost_curve_dataframe_arbitrary_aggregation_column():
+    """`aggregation` isn't limited to 'region'/'technology' — any column name works."""
+    raw = pd.DataFrame(
+        [
+            {
+                "furnace_group_id": "FG1",
+                "year": 2050,
+                "product": "steel",
+                "unit_production_cost": 150.0,
+                "capacity": 75.0,
+                "country": "DEU",
+            },
+            {
+                "furnace_group_id": "FG2",
+                "year": 2050,
+                "product": "steel",
+                "unit_production_cost": 320.0,
+                "capacity": 50.0,
+                "country": "USA",
+            },
+        ]
+    )
+
+    cost_df = _prepare_cost_curve_dataframe(
+        data_frame=raw,
+        product_type="steel",
+        year=2050,
+        aggregation="country",
+        capacity_limit=1.0,
+    )
+
+    assert "country" in cost_df.columns
+    assert set(cost_df["country"]) == {"DEU", "USA"}
+    assert list(cost_df["production_cost"]) == [150.0, 320.0]
+
+
+def test_prepare_cost_curve_dataframe_all_rows_filtered_by_cost_returns_empty_not_crash():
+    """Regression test: rows matching product/year but with non-positive
+    unit_production_cost/capacity used to crash with a KeyError on 'capacity'
+    instead of returning the documented empty-with-columns result — the
+    furnace_group_id collapse built `pd.DataFrame(collapsed_rows)` with no
+    explicit columns, which has zero columns when `collapsed_rows` is empty.
+    Caught by running the per-country cost-curve script against real simulation
+    output, where a country/product slice can easily have every furnace group's
+    cost drop out during filtering (rare at the global-aggregate scale where this
+    path was previously only ever exercised)."""
+    raw = pd.DataFrame(
+        [
+            {
+                "furnace_group_id": "FG1",
+                "year": 2050,
+                "product": "steel",
+                "unit_production_cost": 0.0,  # filtered out: not > 0
+                "capacity": 75.0,
+                "country": "DEU",
+            },
+        ]
+    )
+
+    cost_df = _prepare_cost_curve_dataframe(
+        data_frame=raw,
+        product_type="steel",
+        year=2050,
+        aggregation="country",
+        capacity_limit=1.0,
+    )
+
+    assert cost_df.empty
+    assert list(cost_df.columns) == ["production_cost", "country", "capacity", "clearing_capacity"]

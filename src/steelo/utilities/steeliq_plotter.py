@@ -115,6 +115,79 @@ class PlotConfig:
 
 
 # ============================================================================
+# Cost-curve aggregation color helpers
+# ============================================================================
+
+
+def _assign_aggregation_colors(
+    categories: list[str],
+    known_palette: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
+    """Assign a deterministic color to every category in ``categories``.
+
+    Categories that are keys in ``known_palette`` (e.g. ``region_colors``/
+    ``tech_colors``) keep their curated color. Everything else gets a color from a
+    tiered qualitative colormap (tab10/tab20/hsv, same pattern as
+    ``plot_metallic_charges`` in plotting.py), so arbitrary/open-ended aggregation
+    columns (e.g. country) get visually distinct colors without a hand-maintained
+    palette.
+
+    Args:
+        categories: Unique category values actually present in the data to color.
+            Must already be sorted by the caller — determinism (stable colors
+            across reruns on the same category set) depends on assignment order.
+        known_palette: Optional fixed palette to reuse for matching categories.
+
+    Returns:
+        Dict covering every entry in ``categories``.
+    """
+    colour_scheme: dict[str, Any] = {}
+    if known_palette:
+        colour_scheme.update({c: known_palette[c] for c in categories if c in known_palette})
+
+    unknown = [c for c in categories if c not in colour_scheme]
+    n = len(unknown)
+    if n:
+        cmap = cm.get_cmap("tab10") if n <= 10 else cm.get_cmap("tab20") if n <= 20 else cm.get_cmap("hsv")
+        colour_scheme.update({cat: cmap(i / n) for i, cat in enumerate(unknown)})
+
+    return colour_scheme
+
+
+def _order_legend_categories(present: set[str], known_palette: Optional[dict[str, str]]) -> list[str]:
+    """Order categories for the legend: known-palette categories first (in the
+    palette's own insertion order, preserving today's region/technology legend
+    order), then any remaining categories not in the palette, sorted.
+    """
+    ordered = [c for c in (known_palette or {}) if c in present]
+    ordered += sorted(c for c in present if c not in ordered)
+    return ordered
+
+
+def _compute_cost_curve_y_limit(cost_df: pd.DataFrame) -> float:
+    """Upper y-axis bound for a cost-curve plot, clipped to keep extreme outlier
+    furnaces (e.g. one furnace at $18,000/t among furnaces at $200-600/t) from
+    compressing the visible range. Shared by plot_cost_curve_step and
+    plot_supply_curve so both clip identically.
+
+    Returns 1000.0 as a fallback default if the data has no valid positive cost.
+    """
+    max_cost = cost_df["production_cost"].max()
+    if pd.isna(max_cost) or np.isinf(max_cost) or max_cost <= 0:
+        logger.warning(f"Invalid max production cost: {max_cost}. Using default y-axis range.")
+        return 1000.0
+
+    outlier_cap = 2000.0
+    if max_cost > outlier_cap:
+        return outlier_cap
+
+    upper_percentile = cost_df["production_cost"].quantile(0.995)
+    if pd.notna(upper_percentile) and upper_percentile > 0 and max_cost > upper_percentile * 1.5:
+        return float(upper_percentile * 1.1)
+    return float(max_cost * 1.1)
+
+
+# ============================================================================
 # Main Plotter Class
 # ============================================================================
 
@@ -1829,54 +1902,24 @@ class SteelPlotter:
 
         return self._save_figure(fig, filename)
 
-    def plot_cost_curve_step(
+    def _prepare_and_color_cost_curve(
         self,
         data_file: pd.DataFrame,
         product_type: str,
-        product_demand: float,
         year: int,
+        aggregation: str,
         capacity_limit: float,
-        units: str,
-        clearing_share: float,
-        price_buffer: float,
-        aggregation: str = "region",
-        filename: Optional[str] = None,
-        export_csv: bool = True,
-    ) -> Optional[Path]:
-        """Plot a per-furnace stepped cost curve aggregated by region or technology.
-
-        Args:
-            data_file: Post-processed DataFrame with per-furnace rows for the simulation.
-            product_type: 'steel' or 'iron'.
-            product_demand: Tonnes demanded for the product/year (used to draw the demand line).
-                If None or non-positive, falls back to the sum of `production` for the product/year.
-            year: Year to plot. Falls back to the closest earlier available year if absent.
-            capacity_limit: Multiplier applied to capacity in `_prepare_cost_curve_dataframe`.
-            units: Unit string for the x-axis label (e.g. 'Mt', 'kt', 't').
-            clearing_share: Fraction of cumulative capacity that participates in clearing
-                (must match the engine value for the same product).
-            price_buffer: USD/tonne shortage premium added when demand exceeds the dispatchable
-                slice (must match the engine value for the same product).
-            aggregation: 'region' or 'technology' — drives colour scheme and legend title.
-            filename: Optional override; defaults to `cost_curves/cost_curve_{product_type}_by_{aggregation}_{year}.png`.
-            export_csv: If True, also export the prepared cost-curve dataframe to CSV.
+    ) -> tuple[Optional[pd.DataFrame], dict[str, Any], Optional[dict[str, str]], int]:
+        """Shared prep for cost-curve plots: resolve a missing year to the closest
+        earlier available one, build the sorted/aggregated cost dataframe via
+        `_prepare_cost_curve_dataframe`, and assign deterministic colors per
+        category. Shared by `plot_cost_curve_step` and `plot_supply_curve`.
 
         Returns:
-            Path to saved plot, or None if there is no data to plot.
-
-        Notes:
-            Y-axis is clipped to a 99.5th-percentile band (capped at $2000/t) to keep extreme
-            outliers from compressing the visible range; the clearing-price line annotates
-            "(clipped for scale)" if it falls beyond the visible y-limit.
+            (cost_df, colour_scheme, known_palette, resolved_year). `cost_df` is
+            `None` if there's no data for `product_type`/`year` — callers should
+            log and return `None` rather than plotting.
         """
-        demand = product_demand
-        if (demand is None) or (isinstance(demand, (int, float, np.floating)) and demand <= 0):
-            if "production" in data_file.columns:
-                mask = (data_file["product"] == product_type) & (data_file["year"] == year)
-                demand = float(data_file.loc[mask, "production"].sum())
-            else:
-                demand = 0.0
-
         if "year" in data_file.columns:
             available_years = sorted(set(int(y) for y in data_file["year"].dropna()))
             if year not in available_years and available_years:
@@ -1885,14 +1928,11 @@ class SteelPlotter:
                 year = max(lower_years) if lower_years else min(available_years)
                 self.logger.info(f"Using year {year} instead for cost curve plot")
 
+        known_palette: Optional[dict[str, str]] = None
         if aggregation == "region":
-            colour_scheme = self.config.region_colors
+            known_palette = self.config.region_colors
         elif aggregation == "technology":
-            colour_scheme = self.config.tech_colors
-        else:
-            self.logger.warning(f"Unsupported aggregation '{aggregation}' for cost curve plot. Defaulting to 'region'.")
-            aggregation = "region"
-            colour_scheme = self.config.region_colors
+            known_palette = self.config.tech_colors
 
         cost_df = _prepare_cost_curve_dataframe(
             data_frame=data_file,
@@ -1901,16 +1941,31 @@ class SteelPlotter:
             aggregation=aggregation,
             capacity_limit=capacity_limit,
         )
-
         if cost_df.empty:
-            self.logger.warning(f"No data for {product_type} in year {year}. Skipping cost curve plot.")
-            return None
+            return None, {}, known_palette, year
 
-        clearing_cost, demand_line_x, total_capacity = _compute_market_clearing(
-            cost_df, demand, clearing_share, price_buffer
-        )
+        present_categories = sorted(cost_df[aggregation].dropna().unique().tolist())
+        colour_scheme = _assign_aggregation_colors(present_categories, known_palette=known_palette)
+        return cost_df, colour_scheme, known_palette, year
 
-        fig, ax = plt.subplots(figsize=(10, 6))
+    def _draw_cost_curve_bars(
+        self,
+        ax,
+        cost_df: pd.DataFrame,
+        aggregation: str,
+        colour_scheme: dict[str, Any],
+        known_palette: Optional[dict[str, str]],
+    ) -> tuple[float, Optional[Any]]:
+        """Draw the stepped/filled cost-curve bars, cost-boundary markers, and the
+        aggregation legend onto `ax`. Shared by `plot_cost_curve_step` and
+        `plot_supply_curve` so both render identically for the same data.
+
+        Returns:
+            (total_capacity, legend) — `total_capacity` is the cumulative capacity
+            drawn (0.0 if `cost_df` is empty of capacity); `legend` is the created
+            legend artist (or `None`) so callers needing a second legend box can
+            `ax.add_artist(legend)` before adding another.
+        """
         cum_x = 0.0
 
         for _, row in cost_df.iterrows():
@@ -1944,15 +1999,92 @@ class SteelPlotter:
             y1 = costs[i + 1]
             ax.vlines(x=boundary_x, ymin=y0, ymax=y1, colors="gray", linewidth=0.6, linestyle="--", zorder=1)
 
-        legend_handles = [
-            Patch(color=color, label=agg) for agg, color in colour_scheme.items() if agg in cost_df[aggregation].values
-        ]
-        first_legend = self._style_legend(
+        present_values = set(cost_df[aggregation].dropna().unique())
+        ordered_categories = _order_legend_categories(present_values, known_palette)
+        # Legend is intentionally rendered in full even for many categories (e.g. ~190
+        # countries) rather than truncated to a top-N + "other" bucket — the per-plot
+        # CSV export (export_csv=True) is the precise analysis surface for exact
+        # per-category numbers. If a dense legend proves unwieldy in practice, an
+        # `ncol=` tweak on the legend call is the lightest next step.
+        legend_handles = [Patch(color=colour_scheme[c], label=c) for c in ordered_categories]
+        legend = self._style_legend(
             ax,
             title=aggregation.capitalize(),
             handles=legend_handles,
             labels=[h.get_label() for h in legend_handles],
         )
+        return cum_x, legend
+
+    def plot_cost_curve_step(
+        self,
+        data_file: pd.DataFrame,
+        product_type: str,
+        product_demand: float,
+        year: int,
+        capacity_limit: float,
+        units: str,
+        clearing_share: float,
+        price_buffer: float,
+        aggregation: str = "region",
+        filename: Optional[str] = None,
+        export_csv: bool = True,
+    ) -> Optional[Path]:
+        """Plot a per-furnace stepped cost curve aggregated by an arbitrary column.
+
+        Args:
+            data_file: Post-processed DataFrame with per-furnace rows for the simulation.
+                Can be pre-filtered to any subset of rows (e.g. a technology subset)
+                before calling — the curve is built from whatever rows are passed in.
+            product_type: 'steel' or 'iron'.
+            product_demand: Tonnes demanded for the product/year (used to draw the demand line).
+                If None or non-positive, falls back to the sum of `production` for the product/year
+                *within `data_file`* — when `data_file` is a filtered subset, pass an explicit
+                positive `product_demand` computed from the unfiltered data instead, or this
+                fallback will silently understate demand.
+            year: Year to plot. Falls back to the closest earlier available year if absent.
+            capacity_limit: Multiplier applied to capacity in `_prepare_cost_curve_dataframe`.
+            units: Unit string for the x-axis label (e.g. 'Mt', 'kt', 't').
+            clearing_share: Fraction of cumulative capacity that participates in clearing
+                (must match the engine value for the same product).
+            price_buffer: USD/tonne shortage premium added when demand exceeds the dispatchable
+                slice (must match the engine value for the same product).
+            aggregation: Any column name present in (or derivable on) `data_file`.
+                `'region'`/`'technology'` reuse the curated `PlotConfig` palettes; any other
+                column (e.g. `'country'`, `'iso3'`, or a custom grouping column you've added via
+                `data_file[col] = data_file['iso3'].map(my_mapping)`) gets deterministic
+                auto-assigned colors — see `_assign_aggregation_colors`.
+            filename: Optional override; defaults to `cost_curves/cost_curve_{product_type}_by_{aggregation}_{year}.png`.
+            export_csv: If True, also export the prepared cost-curve dataframe to CSV.
+
+        Returns:
+            Path to saved plot, or None if there is no data to plot.
+
+        Notes:
+            Y-axis is clipped to a 99.5th-percentile band (capped at $2000/t) to keep extreme
+            outliers from compressing the visible range; the clearing-price line annotates
+            "(clipped for scale)" if it falls beyond the visible y-limit.
+        """
+        demand = product_demand
+        if (demand is None) or (isinstance(demand, (int, float, np.floating)) and demand <= 0):
+            if "production" in data_file.columns:
+                mask = (data_file["product"] == product_type) & (data_file["year"] == year)
+                demand = float(data_file.loc[mask, "production"].sum())
+            else:
+                demand = 0.0
+
+        cost_df, colour_scheme, known_palette, year = self._prepare_and_color_cost_curve(
+            data_file, product_type, year, aggregation, capacity_limit
+        )
+        if cost_df is None:
+            self.logger.warning(f"No data for {product_type} in year {year}. Skipping cost curve plot.")
+            return None
+
+        clearing_cost, demand_line_x, total_capacity = _compute_market_clearing(
+            cost_df, demand, clearing_share, price_buffer
+        )
+
+        fig, ax = plt.subplots(figsize=(10, 6))
+        cum_x, first_legend = self._draw_cost_curve_bars(ax, cost_df, aggregation, colour_scheme, known_palette)
 
         annotation_text = f"Market clearing price = {clearing_cost:.1f} $/t"
         share_pct = int(round(clearing_share * 100))
@@ -1974,21 +2106,7 @@ class SteelPlotter:
         else:
             ax.set_xlim(0, 1)
 
-        max_cost = cost_df["production_cost"].max()
-        if pd.isna(max_cost) or np.isinf(max_cost) or max_cost <= 0:
-            self.logger.warning(f"Invalid max production cost: {max_cost}. Using default y-axis range.")
-            ax.set_ylim(0, 1000)
-        else:
-            outlier_cap = 2000.0
-            if max_cost > outlier_cap:
-                y_limit = outlier_cap
-            else:
-                upper_percentile = cost_df["production_cost"].quantile(0.995)
-                if pd.notna(upper_percentile) and upper_percentile > 0 and max_cost > upper_percentile * 1.5:
-                    y_limit = upper_percentile * 1.1
-                else:
-                    y_limit = max_cost * 1.1
-            ax.set_ylim(0, y_limit)
+        ax.set_ylim(0, _compute_cost_curve_y_limit(cost_df))
 
         ax.set_xlabel(f"Cumulative Capacity [{units}]", fontsize=12)
         ax.set_ylabel("Production Cost ($/t)", fontsize=12)
@@ -2047,6 +2165,78 @@ class SteelPlotter:
 
         if filename is None:
             filename = f"{self.COST_CURVES_SUBDIR}/cost_curve_{product_type}_by_{aggregation}_{year}.png"
+
+        if export_csv:
+            self._save_chart_data_to_csv(cost_df, filename, subdir="plots_dir")
+
+        return self._save_figure(fig, filename, subdir="plots_dir")
+
+    def plot_supply_curve(
+        self,
+        data_file: pd.DataFrame,
+        product_type: str,
+        year: int,
+        capacity_limit: float,
+        units: str,
+        aggregation: str = "technology",
+        title: Optional[str] = None,
+        filename: Optional[str] = None,
+        export_csv: bool = True,
+    ) -> Optional[Path]:
+        """Plot a pure step-shaped supply curve (cost vs. cumulative capacity) with
+        no demand line or market-clearing annotation.
+
+        Unlike `plot_cost_curve_step`, this doesn't compare supply to demand — it's
+        intended for a curve already scoped to a subset where a demand comparison
+        isn't meaningful (e.g. one country's or one region's own plants only,
+        where "global demand vs. this subset's supply" would be uninformative).
+        Reuses the same data prep and deterministic-coloring machinery as
+        `plot_cost_curve_step` via `_prepare_and_color_cost_curve`/`_draw_cost_curve_bars`.
+
+        Args:
+            data_file: Post-processed DataFrame with per-furnace rows, already
+                filtered to whatever subset the curve should represent.
+            product_type: 'steel' or 'iron'.
+            year: Year to plot. Falls back to the closest earlier available year if absent.
+            capacity_limit: Multiplier applied to capacity in `_prepare_cost_curve_dataframe`.
+            units: Unit string for the x-axis label (e.g. 'Mt', 'kt', 't').
+            aggregation: Any column name present in `data_file` — drives bar coloring
+                and legend, same as `plot_cost_curve_step`. Defaults to 'technology'
+                since callers typically pre-filter to a single country/region already.
+            title: Optional label (e.g. a country/region name) shown in the chart
+                title; falls back to just the year if omitted.
+            filename: Optional override; defaults to `cost_curves/supply_curve_{product_type}_{year}.png`.
+            export_csv: If True, also export the prepared cost-curve dataframe to CSV.
+
+        Returns:
+            Path to saved plot, or None if there is no data to plot.
+        """
+        cost_df, colour_scheme, known_palette, year = self._prepare_and_color_cost_curve(
+            data_file, product_type, year, aggregation, capacity_limit
+        )
+        if cost_df is None:
+            self.logger.warning(f"No data for {product_type} in year {year}. Skipping supply curve plot.")
+            return None
+
+        fig, ax = plt.subplots(figsize=(10, 6))
+        cum_x, _legend = self._draw_cost_curve_bars(ax, cost_df, aggregation, colour_scheme, known_palette)
+
+        heading = (
+            f"{product_type.title()} supply curve — {title} ({year})"
+            if title
+            else (f"{product_type.title()} supply curve — {year}")
+        )
+        ax.set_title(heading, fontsize=14, fontweight="bold")
+
+        ax.set_xlim(0, cum_x if cum_x > 0 else 1)
+        ax.set_ylim(0, _compute_cost_curve_y_limit(cost_df))
+
+        ax.set_xlabel(f"Cumulative Capacity [{units}]", fontsize=12)
+        ax.set_ylabel("Production Cost ($/t)", fontsize=12)
+        ax.grid(True, alpha=self.config.grid_alpha, linestyle=self.config.grid_linestyle)
+
+        if filename is None:
+            filename = f"{self.COST_CURVES_SUBDIR}/supply_curve_{product_type}_{year}.png"
 
         if export_csv:
             self._save_chart_data_to_csv(cost_df, filename, subdir="plots_dir")

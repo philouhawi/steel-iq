@@ -132,6 +132,71 @@ def test_plot_cost_curve_with_existing_year(sample_output_df, temp_plot_dir):
     assert plot_file.exists(), f"Plot file not created at {plot_file}"
 
 
+def test_plot_cost_curve_with_arbitrary_aggregation_column(sample_output_df, temp_plot_dir, caplog):
+    """`aggregation` isn't limited to 'region'/'technology' — any column works, with no
+    'Unsupported aggregation' warning and no silent fallback to 'region'."""
+    plot_paths = PlotPaths(plots_dir=temp_plot_dir, pam_plots_dir=temp_plot_dir / "pam")
+    plotter = SteelPlotter(config=PlotConfig(), plot_paths=plot_paths)
+
+    with caplog.at_level("WARNING"):
+        result_path = plotter.plot_cost_curve_step(
+            data_file=sample_output_df,
+            product_type="steel",
+            product_demand=1000,
+            year=2028,
+            capacity_limit=0.95,
+            units="Mt",
+            clearing_share=1.0,
+            price_buffer=0.0,
+            aggregation="location",
+        )
+
+    assert result_path is not None
+    assert "Unsupported aggregation" not in caplog.text
+
+    plot_file = temp_plot_dir / SteelPlotter.COST_CURVES_SUBDIR / "cost_curve_steel_by_location_2028.png"
+    assert plot_file.exists(), f"Plot file not created at {plot_file}"
+
+
+def test_plot_supply_curve_has_no_demand_line_and_writes_file(sample_output_df, temp_plot_dir):
+    """plot_supply_curve draws a pure cost-vs-capacity curve: no product_demand
+    argument, no clearing-price/demand reference lines, just the supply curve for
+    whatever subset of data_file is passed in (e.g. one country's own plants)."""
+    plot_paths = PlotPaths(plots_dir=temp_plot_dir, pam_plots_dir=temp_plot_dir / "pam")
+    plotter = SteelPlotter(config=PlotConfig(), plot_paths=plot_paths)
+
+    result_path = plotter.plot_supply_curve(
+        data_file=sample_output_df,
+        product_type="steel",
+        year=2028,
+        capacity_limit=0.95,
+        units="Mt",
+        aggregation="technology",
+        title="Germany",
+        filename="cost_curves/supply_curve_steel_germany_2028.png",
+    )
+
+    assert result_path is not None
+    plot_file = temp_plot_dir / SteelPlotter.COST_CURVES_SUBDIR / "supply_curve_steel_germany_2028.png"
+    assert plot_file.exists(), f"Plot file not created at {plot_file}"
+
+
+def test_plot_supply_curve_returns_none_for_missing_product(sample_output_df, temp_plot_dir):
+    """No 'iron' rows exist in the fixture, so there's nothing to plot."""
+    plot_paths = PlotPaths(plots_dir=temp_plot_dir, pam_plots_dir=temp_plot_dir / "pam")
+    plotter = SteelPlotter(config=PlotConfig(), plot_paths=plot_paths)
+
+    result_path = plotter.plot_supply_curve(
+        data_file=sample_output_df,
+        product_type="iron",
+        year=2028,
+        capacity_limit=0.95,
+        units="Mt",
+    )
+
+    assert result_path is None
+
+
 def test_plot_area_chart_by_region(sample_output_df, temp_plot_dir):
     """Test area chart plotting by region."""
     # Create PlotPaths object for the test
