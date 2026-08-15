@@ -20,6 +20,8 @@ classify_scrap_dominant = plot_subset_cost_curves.classify_scrap_dominant
 build_fossil_subset = plot_subset_cost_curves.build_fossil_subset
 build_scrap_dominant_subset = plot_subset_cost_curves.build_scrap_dominant_subset
 build_furnace_group_enrichment = plot_subset_cost_curves.build_furnace_group_enrichment
+compute_source_co2_per_tonne = plot_subset_cost_curves.compute_source_co2_per_tonne
+compute_feedstock_co2_per_tonne = plot_subset_cost_curves.compute_feedstock_co2_per_tonne
 slugify = plot_subset_cost_curves.slugify
 plot_per_geography = plot_subset_cost_curves.plot_per_geography
 main = plot_subset_cost_curves.main
@@ -297,6 +299,40 @@ def _row(**kwargs):
     return base
 
 
+def _tm_row(**kwargs):
+    base = {
+        "commodity": "pig_iron",
+        "source_type": "Plant-FurnaceGroup",
+        "source_id": "SRC1",
+        "source_location": "DEU",
+        "capacity_at_source": 1000.0,
+        "source_tech": "BF",
+        "destination_type": "Plant-FurnaceGroup",
+        "destination_id": "DST1",
+        "destination_location": "DEU",
+        "allocated_volume": 100.0,
+        "allocation_cost": 0.0,
+        "demand_at_destination": 100.0,
+        "supply_at_source": 100.0,
+    }
+    base.update(kwargs)
+    return base
+
+
+def _source_row(furnace_group_id: str, direct: float, indirect: float, production: float):
+    return _row(
+        furnace_group_id=furnace_group_id,
+        technology="BF",
+        feedstock="io_high",
+        demand=100.0,
+        production=production,
+        **{
+            "emissions_rs-inspired_direct_ghg": direct,
+            "emissions_rs-inspired_indirect_ghg": indirect,
+        },
+    )
+
+
 def test_build_furnace_group_enrichment_identifiers_pass_through():
     df = pd.DataFrame(
         [
@@ -413,6 +449,233 @@ def test_build_furnace_group_enrichment_fine_grained_vopex_sums_to_vopex_plus_se
     assert "VOPEX_demand_share_pct" not in result.columns
 
 
+def test_build_furnace_group_enrichment_emissions_per_tonne():
+    df = pd.DataFrame(
+        [
+            _row(
+                furnace_group_id="FG1",
+                technology="BF",
+                feedstock="io_high",
+                demand=100.0,
+                production=1000.0,
+                **{
+                    "emissions_rs-inspired_direct_ghg": 750.0,
+                    "emissions_rs-inspired_indirect_ghg": 40.0,
+                },
+            ),
+        ]
+    )
+
+    result = build_furnace_group_enrichment(df, 2050)
+
+    assert result.loc["FG1", "CO2_direct_per_t"] == pytest.approx(0.75)
+    assert result.loc["FG1", "CO2_indirect_per_t"] == pytest.approx(0.04)
+
+
+def test_build_furnace_group_enrichment_emissions_per_tonne_zero_production_is_nan_not_inf():
+    df = pd.DataFrame(
+        [
+            _row(
+                furnace_group_id="FG1",
+                technology="BF",
+                feedstock="io_high",
+                demand=100.0,
+                production=0.0,  # idle furnace group
+                **{"emissions_rs-inspired_direct_ghg": 750.0},
+            ),
+        ]
+    )
+
+    result = build_furnace_group_enrichment(df, 2050)
+
+    assert pd.isna(result.loc["FG1", "CO2_direct_per_t"])
+
+
+def test_build_furnace_group_enrichment_emissions_per_tonne_missing_columns_skipped():
+    """No 'production' column at all -> the CO2_*_per_t columns are simply
+    omitted, matching how TOP_LEVEL_COST_COLUMNS already degrades gracefully
+    when a source column is absent, rather than crashing."""
+    df = pd.DataFrame(
+        [
+            _row(furnace_group_id="FG1", technology="BF", feedstock="io_high", demand=100.0),
+        ]
+    )
+
+    result = build_furnace_group_enrichment(df, 2050)
+
+    assert not any(c.startswith("CO2_") for c in result.columns)
+
+
+def test_compute_source_co2_per_tonne_basic():
+    df = pd.DataFrame([_source_row("FG1", direct=750.0, indirect=40.0, production=1000.0)])
+
+    result = compute_source_co2_per_tonne(df, 2050)
+
+    assert result["FG1"] == pytest.approx(0.79)
+
+
+def test_compute_source_co2_per_tonne_zero_production_is_nan():
+    df = pd.DataFrame([_source_row("FG1", direct=750.0, indirect=40.0, production=0.0)])
+
+    result = compute_source_co2_per_tonne(df, 2050)
+
+    assert pd.isna(result["FG1"])
+
+
+def test_compute_source_co2_per_tonne_missing_columns_returns_empty():
+    df = pd.DataFrame([_row(furnace_group_id="FG1", technology="BF", feedstock="io_high", demand=100.0)])
+
+    result = compute_source_co2_per_tonne(df, 2050)
+
+    assert result.empty
+
+
+def test_compute_feedstock_co2_per_tonne_worked_example():
+    """Synthetic worked example (clean round numbers, not tied to any specific
+    simulation run): a BOF (DST1) sources pig_iron from a BF (SRC_A, own
+    footprint 0.79 tCO2/t) and dri_mid from a DRI plant (SRC_B, 1.2 tCO2/t)."""
+    full_df = pd.DataFrame(
+        [
+            _source_row("SRC_A", direct=750.0, indirect=40.0, production=1000.0),  # 0.79 t/t
+            _source_row("SRC_B", direct=600.0, indirect=0.0, production=500.0),  # 1.2 t/t
+            _row(
+                furnace_group_id="DST1",
+                technology="BOF",
+                feedstock="scrap",
+                demand=100.0,
+                production=1000.0,
+                **{"emissions_rs-inspired_direct_ghg": 100.0, "emissions_rs-inspired_indirect_ghg": 50.0},
+            ),
+        ]
+    )
+    tm_df = pd.DataFrame(
+        [
+            _tm_row(commodity="pig_iron", source_id="SRC_A", destination_id="DST1", allocated_volume=300.0),
+            _tm_row(commodity="dri_mid", source_id="SRC_B", destination_id="DST1", allocated_volume=200.0),
+        ]
+    )
+
+    result = compute_feedstock_co2_per_tonne(full_df, tm_df, 2050)
+
+    # (300 * 0.79 + 200 * 1.2) / 1000 own production = (237 + 240) / 1000
+    assert result["DST1"] == pytest.approx(0.477)
+
+    enriched = build_furnace_group_enrichment(full_df, 2050, feedstock_co2_per_t=result)
+    assert enriched.loc["DST1", "CO2_total_per_t"] == pytest.approx(0.1 + 0.05 + 0.477)
+
+
+def test_compute_feedstock_co2_per_tonne_pure_scrap_destination_is_zero_not_nan():
+    full_df = pd.DataFrame(
+        [
+            _row(furnace_group_id="DST_SCRAP", technology="EAF", feedstock="scrap", demand=100.0, production=500.0),
+        ]
+    )
+    tm_df = pd.DataFrame(
+        columns=["commodity", "source_type", "source_id", "destination_type", "destination_id", "allocated_volume"]
+    )
+
+    result = compute_feedstock_co2_per_tonne(full_df, tm_df, 2050)
+
+    assert result["DST_SCRAP"] == 0.0
+
+
+def test_compute_feedstock_co2_per_tonne_all_suppliers_missing_is_nan():
+    full_df = pd.DataFrame(
+        [
+            _row(
+                furnace_group_id="DST_ALL_MISSING", technology="BOF", feedstock="scrap", demand=100.0, production=800.0
+            ),
+        ]
+    )
+    tm_df = pd.DataFrame(
+        [
+            _tm_row(
+                commodity="pig_iron", source_id="SRC_MISSING", destination_id="DST_ALL_MISSING", allocated_volume=400.0
+            ),
+        ]
+    )
+
+    result = compute_feedstock_co2_per_tonne(full_df, tm_df, 2050)
+
+    assert pd.isna(result["DST_ALL_MISSING"])
+
+
+def test_compute_feedstock_co2_per_tonne_partial_missing_supplier_sums_valid_only():
+    full_df = pd.DataFrame(
+        [
+            _source_row("SRC_A", direct=750.0, indirect=40.0, production=1000.0),  # 0.79 t/t
+            _row(furnace_group_id="DST_PARTIAL", technology="BOF", feedstock="scrap", demand=100.0, production=900.0),
+        ]
+    )
+    tm_df = pd.DataFrame(
+        [
+            _tm_row(commodity="pig_iron", source_id="SRC_A", destination_id="DST_PARTIAL", allocated_volume=100.0),
+            _tm_row(commodity="hbi_mid", source_id="SRC_MISSING", destination_id="DST_PARTIAL", allocated_volume=50.0),
+        ]
+    )
+
+    result = compute_feedstock_co2_per_tonne(full_df, tm_df, 2050)
+
+    # SRC_MISSING contributes NaN and is excluded by skipna summation; only
+    # SRC_A's 100 * 0.79 = 79 counts.
+    assert result["DST_PARTIAL"] == pytest.approx(79.0 / 900.0)
+
+
+def test_build_furnace_group_enrichment_without_feedstock_co2_omits_columns():
+    df = pd.DataFrame(
+        [
+            _row(
+                furnace_group_id="FG1",
+                technology="BOF",
+                feedstock="scrap",
+                demand=100.0,
+                production=1000.0,
+                **{"emissions_rs-inspired_direct_ghg": 100.0, "emissions_rs-inspired_indirect_ghg": 50.0},
+            ),
+        ]
+    )
+
+    result = build_furnace_group_enrichment(df, 2050)
+
+    assert "CO2_feedstock_per_t" not in result.columns
+    assert "CO2_total_per_t" not in result.columns
+
+
+def test_build_furnace_group_enrichment_feedstock_co2_nan_propagates_to_total():
+    df = pd.DataFrame(
+        [
+            _row(
+                furnace_group_id="FG1",
+                technology="BOF",
+                feedstock="scrap",
+                demand=100.0,
+                production=1000.0,
+                **{"emissions_rs-inspired_direct_ghg": 100.0, "emissions_rs-inspired_indirect_ghg": 50.0},
+            ),
+        ]
+    )
+    feedstock_co2 = pd.Series({"FG1": float("nan")})
+
+    result = build_furnace_group_enrichment(df, 2050, feedstock_co2_per_t=feedstock_co2)
+
+    assert pd.isna(result.loc["FG1", "CO2_feedstock_per_t"])
+    assert pd.isna(result.loc["FG1", "CO2_total_per_t"])
+
+
+def test_build_furnace_group_enrichment_feedstock_co2_without_production_column():
+    """No 'production' column -> CO2_direct_per_t/CO2_indirect_per_t are
+    themselves omitted (see emissions_per_tonne_missing_columns_skipped above),
+    so CO2_total_per_t must be guarded off too -- CO2_feedstock_per_t alone
+    stays present since it doesn't depend on this FG's own production column."""
+    df = pd.DataFrame([_row(furnace_group_id="FG1", technology="BOF", feedstock="scrap", demand=100.0)])
+    feedstock_co2 = pd.Series({"FG1": 0.477})
+
+    result = build_furnace_group_enrichment(df, 2050, feedstock_co2_per_t=feedstock_co2)
+
+    assert result.loc["FG1", "CO2_feedstock_per_t"] == pytest.approx(0.477)
+    assert "CO2_total_per_t" not in result.columns
+
+
 def _write_post_processed_csv(path: Path) -> None:
     pd.DataFrame(
         [
@@ -463,3 +726,111 @@ def test_main_skips_region_mapping_when_path_missing(tmp_path: Path):
     fossil_dir = output_dir / "cost_curves" / "fossil_unabated"
     assert (fossil_dir / "country").is_dir()
     assert not (fossil_dir / "REMIND_region").exists()
+
+
+def test_main_defaults_output_dir_to_csv_parent(tmp_path: Path):
+    """No output_dir argument -> cost_curves/ lands next to the CSV itself (e.g.
+    inside that simulation run's own sim_<timestamp>/ folder), not some other
+    fixed default location."""
+    run_dir = tmp_path / "sim_20260101_000000"
+    run_dir.mkdir()
+    output_csv = run_dir / "post_processed_2026-01-01_00-00.csv"
+    _write_post_processed_csv(output_csv)
+
+    main(str(output_csv), None, str(tmp_path / "does_not_exist.csv"))
+
+    fossil_dir = run_dir / "cost_curves" / "fossil_unabated"
+    assert (fossil_dir / "country").is_dir()
+
+
+def _write_trade_post_processed_csv(path: Path, year: int) -> None:
+    pd.DataFrame(
+        [
+            {
+                "furnace_group_id": "SRC1",
+                "year": year,
+                "product": "iron",
+                "technology": "BF",
+                "iso3": "DEU",
+                "country": "Germany",
+                "region": "Europe",
+                "unit_production_cost": 150.0,
+                "capacity": 1000.0,
+                "production": 1000.0,
+                "emissions_rs-inspired_direct_ghg": 750.0,
+                "emissions_rs-inspired_indirect_ghg": 40.0,
+            },
+            {
+                "furnace_group_id": "DST1",
+                "year": year,
+                "product": "steel",
+                "technology": "BOF",
+                "iso3": "DEU",
+                "country": "Germany",
+                "region": "Europe",
+                "unit_production_cost": 220.0,
+                "capacity": 100.0,
+                "production": 1000.0,
+                "emissions_rs-inspired_direct_ghg": 100.0,
+                "emissions_rs-inspired_indirect_ghg": 50.0,
+            },
+        ]
+    ).to_csv(path, index=False)
+
+
+def test_main_computes_feedstock_co2_when_tm_allocations_present(tmp_path: Path):
+    """sibling TM/steel_trade_allocations_<year>.csv present -> main() computes
+    CO2_feedstock_per_t/CO2_total_per_t once against the full unfiltered frame
+    and writes them into the exported enriched CSV."""
+    run_dir = tmp_path / "sim_20260101_000002"
+    run_dir.mkdir()
+    year = 2050
+    output_csv = run_dir / "post_processed_2026-01-01_00-02.csv"
+    _write_trade_post_processed_csv(output_csv, year)
+
+    tm_dir = run_dir / "TM"
+    tm_dir.mkdir()
+    pd.DataFrame(
+        [_tm_row(commodity="pig_iron", source_id="SRC1", destination_id="DST1", allocated_volume=300.0)]
+    ).to_csv(tm_dir / f"steel_trade_allocations_{year}.csv", index=False)
+
+    main(str(output_csv), None, str(tmp_path / "does_not_exist.csv"))
+
+    csv_path = (
+        run_dir
+        / "cost_curves"
+        / "fossil_unabated"
+        / "country"
+        / f"supply_curve_steel_fossil_unabated_germany_{year}.csv"
+    )
+    assert csv_path.is_file()
+    enriched = pd.read_csv(csv_path, index_col="furnace_group_id")
+    # SRC1 own footprint: (750 + 40) / 1000 = 0.79 t/t; embodied = 300 * 0.79 = 237;
+    # DST1's own production = 1000 -> CO2_feedstock_per_t = 0.237.
+    assert enriched.loc["DST1", "CO2_feedstock_per_t"] == pytest.approx(0.237)
+    # direct (100/1000=0.1) + indirect (50/1000=0.05) + feedstock (0.237)
+    assert enriched.loc["DST1", "CO2_total_per_t"] == pytest.approx(0.387)
+
+
+def test_main_no_tm_folder_omits_feedstock_co2_columns(tmp_path: Path):
+    """No TM/ subfolder at all -> main() completes normally (no crash) and the
+    exported CSV simply omits CO2_feedstock_per_t/CO2_total_per_t entirely."""
+    run_dir = tmp_path / "sim_20260101_000003"
+    run_dir.mkdir()
+    year = 2050
+    output_csv = run_dir / "post_processed_2026-01-01_00-03.csv"
+    _write_trade_post_processed_csv(output_csv, year)
+
+    main(str(output_csv), None, str(tmp_path / "does_not_exist.csv"))
+
+    csv_path = (
+        run_dir
+        / "cost_curves"
+        / "fossil_unabated"
+        / "country"
+        / f"supply_curve_steel_fossil_unabated_germany_{year}.csv"
+    )
+    assert csv_path.is_file()
+    enriched = pd.read_csv(csv_path, index_col="furnace_group_id")
+    assert "CO2_feedstock_per_t" not in enriched.columns
+    assert "CO2_total_per_t" not in enriched.columns

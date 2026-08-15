@@ -22,8 +22,29 @@ Module clears globally, not per-country). These are pure supply curves.
 
 Produce the input CSV by running a simulation first, e.g.:
 
-    run_simulation --start-year 2025 --end-year 2025 --output-dir ./cost_curve_run
-    # -> post-processed CSV at ./cost_curve_run/post_processed_<timestamp>.csv
+    run_simulation --start-year 2025 --end-year 2025
+    # -> post-processed CSV at <STEELO_HOME>/output/sim_<timestamp>/post_processed_<timestamp2>.csv
+    # (--output-dir is NOT honored by run_simulation for where results land -- see
+    # docs/user_guide/running_simulations_locally.md / set STEELO_HOME instead)
+
+By default (no output_dir argument), this script writes cost_curves/ as a SIBLING
+of that post_processed_<timestamp>.csv, inside the same simulation run's own
+output folder (next to its TM/, plots/, data/ subfolders) -- pass an explicit
+output_dir as the second CLI argument to redirect elsewhere instead.
+
+Each exported supply_curve_*.csv is enriched (see build_furnace_group_enrichment)
+with plant identifiers, feedstock shares, a production-cost component breakdown,
+and per-tonne CO2e. `CO2_direct_per_t`/`CO2_indirect_per_t` are each furnace
+group's OWN process emissions (plant-specific by its actual feedstock mix, but the
+per-tonne FACTOR for each metallic-charge type is a flat global lookup -- NOT
+traced to the specific upstream plant that supplied it; see
+EMISSIONS_PER_TONNE_COLUMNS below). `CO2_feedstock_per_t` closes that gap
+separately: the embodied carbon of a steel plant's PURCHASED pig_iron/DRI/HBI,
+attributed to the SPECIFIC upstream furnace group(s) that actually supplied it
+(via TM/steel_trade_allocations_<year>.csv, a sibling of the post-processed CSV) --
+so a BOF sourcing pig_iron from a CCS-equipped BF now genuinely differs from one
+sourcing from a conventional BF. `CO2_total_per_t` = direct + indirect +
+feedstock. See compute_feedstock_co2_per_tonne below for the full explanation.
 
 See docs/user_guide/running_simulations_locally.md for more on running simulations.
 (On Windows, if data preparation fails with a UnicodeEncodeError from a `console.print`
@@ -109,6 +130,37 @@ TOP_LEVEL_COST_COLUMNS = {
     "SECOUT": "unit_secondary_output_costs",
     "SUBSIDY_total": "unit_subsidy_total",
 }
+
+# Per-tonne CO2e columns added to the enrichment output. Source columns
+# (emissions_rs-inspired_*) are furnace-group-level TOTALS (tCO2e for that FG's
+# actual annual production), duplicated across feedstock rows like unit_vopex --
+# divided by `production` in build_furnace_group_enrichment() to get intensity
+# (tCO2e/t).
+#
+# IMPORTANT CAVEAT (confirmed via domain code trace): the total correctly reflects
+# each plant's own ACTUAL feedstock mix (e.g. its real scrap/virgin-iron blend),
+# but the per-tonne factor for each metallic-charge TYPE is a flat global lookup
+# (TechnologyEmissionFactors, src/steelo/domain/models.py:498-509) keyed only by
+# (technology, boundary, metallic_charge, reductant) -- NOT traced to the specific
+# upstream plant that supplied it. A BOF sourcing pig_iron from a CCS-equipped BF
+# is charged the same as one sourcing from a conventional BF. See
+# calculate_emissions.py:118-176 for the actual factor lookup/application. Only
+# the "rs-inspired" boundary is included here (not worldsteel_no_opt_credits /
+# worldsteel_opt_credits), per the user's request.
+#
+# This per-plant-own-process limitation is specifically what CO2_feedstock_per_t
+# (see compute_feedstock_co2_per_tonne below) addresses separately, by tracing the
+# actual upstream supplier(s) for purchased metallic charge instead of a flat factor.
+EMISSIONS_PER_TONNE_COLUMNS = {
+    "CO2_direct_per_t": "emissions_rs-inspired_direct_ghg",
+    "CO2_direct_with_biomass_per_t": "emissions_rs-inspired_direct_with_biomass_ghg",
+    "CO2_indirect_per_t": "emissions_rs-inspired_indirect_ghg",
+}
+
+# source_type/destination_type values in steel_trade_allocations_<year>.csv marking
+# a plant-to-plant furnace-group trade (as opposed to e.g. "Supplier" for scrap/ore,
+# or "DemandCenter" for finished-steel deliveries to a demand region).
+TM_FURNACE_GROUP_ENDPOINT_TYPE = "Plant-FurnaceGroup"
 
 # Fine-grained cost columns, grouped by the top-level component they belong to.
 # VOPEX_<material> columns are derived dynamically from `cost_breakdown - <material>`
@@ -278,13 +330,136 @@ def _compute_feedstock_shares(df: pd.DataFrame, feedstock_types: set, technologi
     return shares
 
 
-def build_furnace_group_enrichment(raw_geo_df: pd.DataFrame, year: int) -> pd.DataFrame:
+def compute_source_co2_per_tonne(full_post_processed_df: pd.DataFrame, year: int) -> pd.Series:
+    """Float Series indexed by furnace_group_id: each furnace group's OWN
+    direct+indirect CO2e per tonne of its OWN production (rs-inspired boundary,
+    direct_ghg + indirect_ghg only -- NOT direct_with_biomass_ghg; these are
+    alternative accountings of the same direct emissions and must never be added
+    together, matching the existing convention in
+    src/steelo/domain/datacollector.py:333-337), for `year`.
+
+    MUST be called with the FULL (unfiltered) post-processed dataframe -- every
+    furnace group in the world, not one geography's -- since this is the
+    reusable "own-footprint" building block that compute_feedstock_co2_per_tonne
+    attributes to a downstream buyer's purchased metallic charge, and that buyer
+    can be anywhere.
+
+    NaN for a furnace group whose production is <=0/missing (divide-by-zero
+    guard, mirrors the EMISSIONS_PER_TONNE_COLUMNS handling in
+    build_furnace_group_enrichment). Empty float Series if required columns are
+    absent entirely, matching compute_scrap_share's convention.
+    """
+    required = {
+        "furnace_group_id",
+        "year",
+        "production",
+        "emissions_rs-inspired_direct_ghg",
+        "emissions_rs-inspired_indirect_ghg",
+    }
+    if not required.issubset(full_post_processed_df.columns):
+        return pd.Series(dtype=float)
+
+    year_df = full_post_processed_df[full_post_processed_df["year"] == year]
+    if year_df.empty:
+        return pd.Series(dtype=float)
+
+    scalars = year_df.groupby("furnace_group_id").agg(
+        production=("production", "first"),
+        direct=("emissions_rs-inspired_direct_ghg", "first"),
+        indirect=("emissions_rs-inspired_indirect_ghg", "first"),
+    )
+    safe_production = scalars["production"].where(scalars["production"] > 0)
+    return (scalars["direct"] + scalars["indirect"]) / safe_production
+
+
+def compute_feedstock_co2_per_tonne(
+    full_post_processed_df: pd.DataFrame,
+    tm_allocations_df: pd.DataFrame,
+    year: int,
+) -> pd.Series:
+    """Float Series indexed by furnace_group_id (the CONSUMING/destination
+    furnace group), covering every furnace group present in
+    `full_post_processed_df` for `year`: embodied CO2e per tonne of the
+    destination's OWN production, attributed from the specific upstream furnace
+    group(s) that supplied its purchased metallic charge, per
+    steel_trade_allocations_<year>.csv. Single hop only -- a supplier's own
+    direct+indirect (compute_source_co2_per_tonne) already captures its full
+    footprint, no recursive multi-hop tracing needed.
+
+    MUST be called with the FULL, unfiltered post-processed dataframe (not a
+    geography-filtered subset) -- a supplier can be located in a different
+    country/region than the consumer, so a filtered dataframe would silently
+    miss suppliers outside that geography. `tm_allocations_df` has no `year`
+    column of its own (the year is embedded in the source filename), so only
+    `full_post_processed_df` is filtered by `year` here.
+
+    Edge cases:
+    - Scrap/iron-ore rows never enter the sum: filtering by
+      `source_type == TM_FURNACE_GROUP_ENDPOINT_TYPE` and
+      `commodity.isin(METALLIC_CHARGE_FEEDSTOCKS)` naturally excludes them
+      (confirmed against real data: scrap rows have source_type == "Supplier").
+    - A destination with ZERO qualifying metallic-charge-from-furnace-group rows
+      (e.g. 100% scrap-fed) gets 0.0, not NaN -- "confirmed nothing to
+      attribute" is a real computed answer, not missing data.
+    - A destination with qualifying rows, but where SOME supplier's own
+      production/emissions are unavailable: that supplier's embodied
+      contribution is NaN and is excluded from the destination's sum (skipna
+      summing). If EVERY qualifying supplier for a destination is like this,
+      the destination's total is NaN (not 0.0, which would wrongly claim
+      "confirmed zero") -- see the `sum(min_count=1)` + `reindex(fill_value=0.0)`
+      combination below, which is the crux of this function.
+    - Destination's own production <=0/missing -> NaN (divide-by-zero guard).
+    """
+    required = {"furnace_group_id", "year", "production"}
+    tm_required = {"commodity", "source_type", "source_id", "destination_type", "destination_id", "allocated_volume"}
+    if not required.issubset(full_post_processed_df.columns) or not tm_required.issubset(tm_allocations_df.columns):
+        return pd.Series(dtype=float)
+
+    year_df = full_post_processed_df[full_post_processed_df["year"] == year]
+    if year_df.empty:
+        return pd.Series(dtype=float)
+    all_fg_ids = year_df["furnace_group_id"].unique()
+
+    source_co2_per_t = compute_source_co2_per_tonne(full_post_processed_df, year)
+
+    rows = tm_allocations_df[
+        (tm_allocations_df["source_type"] == TM_FURNACE_GROUP_ENDPOINT_TYPE)
+        & (tm_allocations_df["destination_type"] == TM_FURNACE_GROUP_ENDPOINT_TYPE)
+        & (tm_allocations_df["commodity"].isin(METALLIC_CHARGE_FEEDSTOCKS))
+    ].copy()
+    rows["embodied_co2"] = rows["allocated_volume"] * rows["source_id"].map(source_co2_per_t)
+
+    # min_count=1: a destination group that is present but 100% NaN contributions
+    # -> NaN (not 0.0, pandas' default for an all-NaN/empty sum).
+    embodied_by_destination = rows.groupby("destination_id")["embodied_co2"].sum(min_count=1)
+
+    production = year_df.groupby("furnace_group_id")["production"].first()
+    safe_production = production.where(production > 0)
+
+    # reindex's fill_value only backfills labels ABSENT from embodied_by_destination
+    # (e.g. pure-scrap destinations, or destinations with no metallic-charge trade
+    # at all) -- it never overwrites an existing NaN for a label that IS present,
+    # so the min_count=1 "all suppliers missing -> NaN" case survives this step.
+    embodied_total = embodied_by_destination.reindex(all_fg_ids, fill_value=0.0)
+    return embodied_total / safe_production.reindex(all_fg_ids)
+
+
+def build_furnace_group_enrichment(
+    raw_geo_df: pd.DataFrame, year: int, feedstock_co2_per_t: pd.Series | None = None
+) -> pd.DataFrame:
     """One row per furnace_group_id present in raw_geo_df for `year`: identifiers
     (iso3, plant_id, plant_group_id, technology), feedstock shares (share_<type>
     columns — metallic-charge shares for BOF/EAF, iron-ore shares for BF/DRI, NaN
-    where not applicable), and a unit_production_cost component breakdown
-    (top-level columns first, then fine-grained columns prefixed by their parent
-    — see TOP_LEVEL_COST_COLUMNS / *_FINE_GRAINED_COLUMNS above).
+    where not applicable), a unit_production_cost component breakdown (top-level
+    columns first, then fine-grained columns prefixed by their parent — see
+    TOP_LEVEL_COST_COLUMNS / *_FINE_GRAINED_COLUMNS above), and per-tonne CO2e
+    columns (CO2_*_per_t — see EMISSIONS_PER_TONNE_COLUMNS above for the important
+    caveat: plant-specific by actual feedstock mix, but the per-tonne FACTOR for
+    each metallic-charge type is a flat global lookup, not traced to the specific
+    upstream plant that supplied it). If `feedstock_co2_per_t` is provided, adds
+    CO2_feedstock_per_t (embodied CO2 of purchased metallic charge, traced to the
+    actual upstream furnace group(s) via compute_feedstock_co2_per_tonne) and
+    CO2_total_per_t (= CO2_direct_per_t + CO2_indirect_per_t + CO2_feedstock_per_t).
 
     Meant to be merged onto the collapsed cost_df that plot_supply_curve exports,
     which discards furnace_group_id and all of this detail during its per-furnace-
@@ -299,13 +474,33 @@ def build_furnace_group_enrichment(raw_geo_df: pd.DataFrame, year: int) -> pd.Da
     # groupby().first() picks the (first non-null) constant value per furnace group.
     identifier_columns = [c for c in ["iso3", "plant_id", "plant_group_id", "technology"] if c in year_df.columns]
     top_level_source_columns = [c for c in TOP_LEVEL_COST_COLUMNS.values() if c in year_df.columns]
-    scalar_columns = list(dict.fromkeys(identifier_columns + top_level_source_columns))
+    emissions_source_columns = [c for c in EMISSIONS_PER_TONNE_COLUMNS.values() if c in year_df.columns]
+    production_column = ["production"] if "production" in year_df.columns else []
+    scalar_columns = list(
+        dict.fromkeys(identifier_columns + top_level_source_columns + emissions_source_columns + production_column)
+    )
     scalars = year_df.groupby("furnace_group_id")[scalar_columns].first()
 
     result = scalars[identifier_columns].copy()
     for label, csv_col in TOP_LEVEL_COST_COLUMNS.items():
         if csv_col in scalars.columns:
             result[label] = scalars[csv_col]
+
+    if "production" in scalars.columns:
+        # production <= 0 (idle FGs) or missing -> NaN, not a divide-by-zero inf/crash.
+        safe_production = scalars["production"].where(scalars["production"] > 0)
+        for label, csv_col in EMISSIONS_PER_TONNE_COLUMNS.items():
+            if csv_col in scalars.columns:
+                result[label] = scalars[csv_col] / safe_production
+
+    if feedstock_co2_per_t is not None:
+        result["CO2_feedstock_per_t"] = feedstock_co2_per_t.reindex(result.index)
+        if "CO2_direct_per_t" in result.columns and "CO2_indirect_per_t" in result.columns:
+            # Plain addition: NaN propagates automatically wherever any input is
+            # unavailable for that FG -- never a misleadingly-incomplete total.
+            result["CO2_total_per_t"] = (
+                result["CO2_direct_per_t"] + result["CO2_indirect_per_t"] + result["CO2_feedstock_per_t"]
+            )
 
     steel_shares = _compute_feedstock_shares(year_df, METALLIC_CHARGE_FEEDSTOCKS, STEEL_TECHNOLOGIES_FOR_SHARES)
     iron_shares = _compute_feedstock_shares(year_df, IRON_ORE_FEEDSTOCKS, IRON_TECHNOLOGIES_FOR_SHARES)
@@ -331,7 +526,12 @@ def build_furnace_group_enrichment(raw_geo_df: pd.DataFrame, year: int) -> pd.Da
 
 
 def _write_enriched_csv(
-    plotter: SteelPlotter, geo_df: pd.DataFrame, product_type: str, year: int, filename: str
+    plotter: SteelPlotter,
+    geo_df: pd.DataFrame,
+    product_type: str,
+    year: int,
+    filename: str,
+    feedstock_co2_per_t: pd.Series | None = None,
 ) -> None:
     """Write the identifiers/feedstock-share/cost-breakdown-enriched CSV alongside
     a supply-curve PNG, at the same path `plot_supply_curve` would otherwise have
@@ -353,7 +553,7 @@ def _write_enriched_csv(
     if core.empty:
         return
 
-    enrichment = build_furnace_group_enrichment(geo_df, year)
+    enrichment = build_furnace_group_enrichment(geo_df, year, feedstock_co2_per_t=feedstock_co2_per_t)
     enriched = core.join(enrichment, how="left")
     enriched = enriched.sort_values("production_cost")
     enriched["clearing_capacity"] = enriched["capacity"].cumsum()
@@ -370,15 +570,22 @@ def plot_per_geography(
     year: int,
     geo_column: str,
     label: str,
+    feedstock_co2_per_t: pd.Series | None = None,
 ) -> list[Path]:
     """One standalone supply-curve chart per unique value of `geo_column`
     (e.g. 'country' or 'region') present in `subset_df` — colored by technology
     within that single geography. Skips geographies with no rows for `product_type`.
 
     Each chart's CSV export is enriched with plant identifiers, feedstock shares,
-    and a unit-cost-component breakdown (see build_furnace_group_enrichment) —
-    written by this function directly rather than via plot_supply_curve's own
-    (much narrower) CSV export.
+    a unit-cost-component breakdown, and CO2 intensity (see
+    build_furnace_group_enrichment) — written by this function directly rather
+    than via plot_supply_curve's own (much narrower) CSV export.
+
+    `feedstock_co2_per_t` should be computed ONCE against the FULL unfiltered
+    dataframe (see compute_feedstock_co2_per_tonne) and passed in here, since a
+    furnace group's upstream supplier can be located in a different geography
+    than this single-geography `subset_df` -- narrowing before that computation
+    would silently drop valid cross-border suppliers.
     """
     written: list[Path] = []
     if geo_column not in subset_df.columns:
@@ -402,20 +609,45 @@ def plot_per_geography(
         )
         if path is not None:
             written.append(path)
-            _write_enriched_csv(plotter, geo_df, product_type, year, filename)
+            _write_enriched_csv(plotter, geo_df, product_type, year, filename, feedstock_co2_per_t=feedstock_co2_per_t)
     return written
 
 
 def main(
     csv_path: str,
-    output_dir: str = "./output/subset_cost_curves",
+    output_dir: str | None = None,
     mapping_csv_path: str | None = str(DEFAULT_MAPPING_CSV),
 ) -> None:
+    """`output_dir` defaults to the post-processed CSV's own directory, so
+    `cost_curves/` lands as a sibling of `post_processed_<timestamp>.csv` inside
+    that simulation run's own output folder (e.g. next to its `TM/`/`plots/`/
+    `data/` subfolders) rather than a separate fixed location. Pass an explicit
+    `output_dir` to redirect elsewhere.
+    """
     output_df = pd.read_csv(csv_path)
+    if output_dir is None:
+        output_dir = str(Path(csv_path).resolve().parent)
     plot_paths = PlotPaths(plots_dir=Path(output_dir))
     plotter = SteelPlotter(config=PlotConfig(), plot_paths=plot_paths)
 
     year = int(output_df["year"].max())
+
+    # TM/steel_trade_allocations_<year>.csv is a sibling of post_processed_*.csv
+    # inside the same sim_<timestamp>/ folder. Computed ONCE here against the
+    # FULL unfiltered output_df (never a geography-filtered subset -- suppliers
+    # can be cross-border) and threaded down to every plot_per_geography call.
+    # Missing/unreadable file -> graceful degradation: columns simply omitted.
+    feedstock_co2_per_t: pd.Series | None = None
+    tm_path = Path(csv_path).resolve().parent / "TM" / f"steel_trade_allocations_{year}.csv"
+    if tm_path.is_file():
+        try:
+            tm_df = pd.read_csv(tm_path)
+            feedstock_co2_per_t = compute_feedstock_co2_per_tonne(output_df, tm_df, year)
+        except Exception as exc:
+            print(f"Could not compute feedstock CO2 from {tm_path}: {exc}")
+            feedstock_co2_per_t = None
+    else:
+        print(f"No TM allocations file at {tm_path}; CO2_feedstock_per_t/CO2_total_per_t will be omitted.")
 
     subsets = {
         "fossil_unabated": build_fossil_subset,
@@ -437,18 +669,21 @@ def main(
                 print(f"No {label} data for {product_type} in {year}; skipping.")
                 continue
             for geo_column in geo_columns:
-                written = plot_per_geography(plotter, subset_df, product_type, year, geo_column, label)
+                written = plot_per_geography(
+                    plotter, subset_df, product_type, year, geo_column, label, feedstock_co2_per_t=feedstock_co2_per_t
+                )
                 print(f"Wrote {len(written)} {label}/{geo_column} charts for {product_type} {year}")
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(
-            "Usage: python plot_subset_cost_curves.py <post_processed_csv_path> [output_dir] [region_mapping_csv_path]"
+            "Usage: python plot_subset_cost_curves.py <post_processed_csv_path> [output_dir] [region_mapping_csv_path]\n"
+            "  output_dir defaults to the CSV's own directory (cost_curves/ saved next to it)."
         )
         sys.exit(1)
     main(
         sys.argv[1],
-        sys.argv[2] if len(sys.argv) > 2 else "./output/subset_cost_curves",
+        sys.argv[2] if len(sys.argv) > 2 else None,
         sys.argv[3] if len(sys.argv) > 3 else str(DEFAULT_MAPPING_CSV),
     )
