@@ -55,6 +55,14 @@ checkpoints/
 trade_lp_variables.csv
 *.log
 
+# STEELO_HOME contents, when STEELO_HOME points at the repo root (see
+# ~/.steelo/.env-equivalent PowerShell profile setup, 2026-08-14)
+/data_cache/
+/preparation_cache/
+/temp_prep/
+/data/
+/output_latest/
+
 # master input
 *master_input_*.xlsx
 
