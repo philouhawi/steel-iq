@@ -285,14 +285,19 @@ def bootstrap_simulation(
         repository.demand_centers.add_list(repository_json.demand_centers.list())
         repository.suppliers.add_list(repository_json.suppliers.list())
 
-        # Apply use_iron_ore_premiums flag to iron ore supplier costs
+        # Apply use_iron_ore_premiums flag (and any cost-scenario iron ore multiplier) to iron ore supplier costs
+        from .data.cost_scenarios import select_iron_ore_production_cost
+
+        iron_ore_multiplier = config.cost_scenario.iron_ore_cost_multiplier if config.cost_scenario else 1.0
         for supplier in repository.suppliers.list():
-            if config.use_iron_ore_premiums and supplier.mine_price_by_year:
-                # Copy mine_price_by_year to production_cost_by_year
-                supplier.production_cost_by_year = supplier.mine_price_by_year.copy()
-            elif not config.use_iron_ore_premiums and supplier.mine_cost_by_year:
-                # Copy mine_cost_by_year to production_cost_by_year
-                supplier.production_cost_by_year = supplier.mine_cost_by_year.copy()
+            production_cost = select_iron_ore_production_cost(
+                mine_cost_by_year=supplier.mine_cost_by_year,
+                mine_price_by_year=supplier.mine_price_by_year,
+                use_iron_ore_premiums=config.use_iron_ore_premiums,
+                multiplier=iron_ore_multiplier,
+            )
+            if production_cost is not None:
+                supplier.production_cost_by_year = production_cost
             # If mine_cost/mine_price dictionaries are empty (e.g., for scrap suppliers), keep existing production_cost_by_year
 
         # Plant groups setup from SimulationRunner.setup()

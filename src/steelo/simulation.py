@@ -40,6 +40,7 @@ from .furnace_breakdown_logging_minimal import FurnaceBreakdownLogger
 
 if TYPE_CHECKING:
     from .adapters.repositories import Repository
+    from .data.cost_scenarios import CostScenario
 
 # Initialize base logging configuration at module import
 LoggingConfig.configure_base_loggers()
@@ -399,6 +400,11 @@ class SimulationConfig:
     chosen_emissions_boundary_for_carbon_costs: str = "rs-inspired"
     use_iron_ore_premiums: bool = True
     green_steel_emissions_limit: float = 0.4  # in tCO2/tsteel
+
+    # Optional feedstock cost sensitivity scenario (e.g. +10% coking coal/coal, +5% iron ore).
+    # Applied at the point input costs enter the simulation; master_input itself is never modified.
+    # See scenarios/README.md.
+    cost_scenario: Optional["CostScenario"] = None
     # Use InitVar to accept but not store deprecated parameter for backward compatibility
     global_bf_ban: InitVar[bool] = None
     include_tariffs: bool = True  # Whether to include tariffs in trade modeling

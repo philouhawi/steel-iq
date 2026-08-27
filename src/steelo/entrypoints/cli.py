@@ -150,10 +150,41 @@ def run_full_simulation() -> str:
         default=0.8,
         help="Ratio of steel price for iron floor when pegging is enabled (default: 0.8 = 80%%)",
     )
+    parser.add_argument(
+        "--cost-scenario",
+        type=str,
+        default=None,
+        help=(
+            "Path to a YAML cost scenario file applying sensitivity multipliers to feedstock costs "
+            "(coking coal, coal, electricity, iron ore) without modifying master_input. "
+            "See scenarios/README.md for the format and example scenarios."
+        ),
+    )
+    parser.add_argument(
+        "--cost-scenario-name",
+        type=str,
+        default=None,
+        help=(
+            "Which named scenario to use from --cost-scenario, when that file defines multiple "
+            "under a top-level `scenarios:` key (e.g. scenarios/feedstock_cost_sensitivities.yaml). "
+            "Not needed for a file defining a single scenario."
+        ),
+    )
 
     # Parse the command-line arguments
     try:
         args = parser.parse_args()
+
+        cost_scenario = None
+        if args.cost_scenario:
+            from ..data.cost_scenarios import load_cost_scenario
+
+            cost_scenario = load_cost_scenario(Path(args.cost_scenario), name=args.cost_scenario_name)
+            console.print(
+                f"[green]Cost scenario loaded:[/green] {cost_scenario.name} "
+                f"(input_cost_multipliers={cost_scenario.input_cost_multipliers}, "
+                f"iron_ore_cost_multiplier={cost_scenario.iron_ore_cost_multiplier})"
+            )
 
         # Setup directories
         steelo_home = Path(args.steelo_home)
@@ -267,6 +298,7 @@ def run_full_simulation() -> str:
                 console.print(f"[blue]Using custom baseload power simulation directory: {baseload_dir}[/blue]")
 
             config = SimulationConfig.from_data_directory(**config_kwargs)
+            config.cost_scenario = cost_scenario
 
             # Override clustering setting from command line
             if args.enable_clustering:
@@ -347,6 +379,7 @@ def run_full_simulation() -> str:
                     console.print(f"[blue]Using custom baseload power simulation directory: {baseload_dir}[/blue]")
 
                 config = SimulationConfig.from_data_directory(**config_kwargs)
+                config.cost_scenario = cost_scenario
 
                 # Override clustering setting from command line
                 if args.enable_clustering:
@@ -416,10 +449,13 @@ def run_full_simulation() -> str:
             sys.exit(1)
 
         # Create "latest" symlink within output directory
-        latest_link = output_base / "latest"
-        if latest_link.exists() or latest_link.is_symlink():
-            latest_link.unlink()
-        latest_link.symlink_to(output_dir.name)
+        try:
+            latest_link = output_base / "latest"
+            if latest_link.exists() or latest_link.is_symlink():
+                latest_link.unlink()
+            latest_link.symlink_to(output_dir.name)
+        except OSError as e:
+            console.print(f"[yellow]Warning: Could not create 'latest' symlink: {e}[/yellow]")
 
         # Create output symlink at steelo_home level
         try:

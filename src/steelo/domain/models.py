@@ -7516,14 +7516,31 @@ class Environment:
         """
         Initialize the input costs for the environment.
 
+        If `self.config.cost_scenario` is set, its `input_cost_multipliers` are applied here,
+        scaling the named commodities (e.g. "coking_coal", "coal", "electricity") for every
+        country/year. This is a sensitivity-analysis knob only - it never touches master_input
+        or the generated JSON fixtures.
+
         Args:
             input_costs (list[InputCosts]): A list of InputCosts objects to be added to the environment.
         """
+        from ..data.cost_scenarios import apply_input_cost_multipliers
+
+        cost_scenario = self.config.cost_scenario
+        multipliers = cost_scenario.input_cost_multipliers if cost_scenario is not None else {}
+        if multipliers and cost_scenario is not None:
+            known_commodities = {commodity for ic in input_costs_list for commodity in ic.costs}
+            unknown = set(multipliers) - known_commodities
+            if unknown:
+                raise ValueError(
+                    f"Cost scenario '{cost_scenario.name}' input_cost_multipliers reference unknown "
+                    f"commodities {sorted(unknown)}; known commodities are {sorted(known_commodities)}"
+                )
+
         for ic in input_costs_list:
             if ic.iso3 not in self.input_costs:
                 self.input_costs[ic.iso3] = {}
-            # Assuming InputCosts has a method or property to get the cost
-            self.input_costs[ic.iso3][ic.year] = ic.costs
+            self.input_costs[ic.iso3][ic.year] = apply_input_cost_multipliers(ic.costs, multipliers)
 
     def set_capex_and_debt_in_furnace_groups(self, world_plants_list: list[Plant]) -> None:
         """
