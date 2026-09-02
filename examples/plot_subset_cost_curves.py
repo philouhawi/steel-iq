@@ -9,9 +9,9 @@ country AND per macro-region, for two subsets of the fleet:
    within "fossil").
 2. "Scrap EAF" (output label kept for continuity; classification is technology-
    agnostic — see below) — furnace groups of any technology whose metallic-charge
-   feedstock is >=85% scrap by mass (SCRAP_SHARE_THRESHOLD), not an exact-match
-   requirement. A furnace group blending e.g. 90% scrap with 10% DRI still counts
-   as scrap-dominant; one at 18% scrap stays in fossil_unabated.
+   feedstock is >=50% scrap by mass (SCRAP_SHARE_THRESHOLD), not an exact-match
+   requirement. A furnace group blending e.g. 60% scrap with 40% DRI still counts
+   as scrap-dominant; one at 40% scrap stays in fossil_unabated.
 
 Each chart is built ONLY from that single country's (or region's) own qualifying
 plants — e.g. "Germany's fossil steel plants" or "Europe's fossil steel plants" —
@@ -208,12 +208,21 @@ def is_fossil_unabated(row: pd.Series) -> bool:
 
 
 # A furnace group is "scrap-dominant" once its metallic-charge feedstock mass-share
-# of scrap is at or above this threshold. Below it (even a large minority, e.g.
-# ~82% in real 2025 data — furnace_group_id P100000120853_0), it stays in
-# fossil_unabated if it otherwise qualifies. Applies to ANY technology, not just
-# EAF — real data shows BOF also carries some scrap (up to ~30%), well under this
-# threshold, but the check must not be EAF-only to stay correct if that changes.
-SCRAP_SHARE_THRESHOLD = 0.85
+# of scrap is at or above this threshold. Below it, it stays in fossil_unabated if
+# it otherwise qualifies. Applies to ANY technology, not just EAF — real data shows
+# BOF also carries some scrap (up to ~30%), well under this threshold, but the
+# check must not be EAF-only to stay correct if that changes.
+#
+# Lowered from 0.85 to 0.50 (2026-09-02): at 0.85, real 2025/2035 baseline data
+# showed a clean split (own-process-only CO2 intensity, no furnace group above
+# ~1.0 tCO2e/t total). At 0.50, the widened bucket pulls in furnace groups whose
+# footprint is increasingly dominated by embodied CO2 in their purchased non-scrap
+# metallic charge (pig_iron/DRI) rather than their own process -- in the 2035
+# baseline run, furnace groups newly captured between 50-66% scrap averaged
+# ~1.5+ tCO2e/t total (vs. ~0.26 tCO2e/t mean for the >=85% bucket), up to a max of
+# ~1.99 tCO2e/t. This is an intentional accepted tradeoff, not an oversight -- see
+# chat history for the full sensitivity analysis before changing this again.
+SCRAP_SHARE_THRESHOLD = 0.50
 
 
 def compute_scrap_share(df: pd.DataFrame, year: int) -> pd.Series:

@@ -93,9 +93,9 @@ def test_compute_scrap_share_returns_empty_series_when_columns_missing(missing_c
 @pytest.mark.parametrize(
     ("scrap_demand", "other_demand", "expected"),
     [
-        (851.0, 149.0, True),
-        (850.0, 150.0, True),  # exactly at threshold -> counts as scrap-dominant (>=)
-        (849.0, 151.0, False),
+        (501.0, 499.0, True),
+        (500.0, 500.0, True),  # exactly at threshold -> counts as scrap-dominant (>=)
+        (499.0, 501.0, False),
     ],
 )
 def test_classify_scrap_dominant_threshold_boundary(scrap_demand, other_demand, expected):
@@ -182,7 +182,7 @@ def test_build_fossil_subset_excludes_scrap_dominant_but_keeps_partial_blends():
     """Regression test for the original bug: a furnace group blended 90%
     scrap/10% dri_mid used to stay in fossil_unabated (exact-match logic only
     excluded 100%-scrap furnace groups). It must now be excluded — scrap-share
-    >=85% counts as scrap-dominant. A minor blend (~18% scrap, mirroring real
+    >=50% counts as scrap-dominant. A minor blend (~18% scrap, mirroring real
     furnace_group_id P100000120006_0) must still stay fossil, proving the
     threshold doesn't over-trigger on small blends."""
     df = pd.DataFrame(
