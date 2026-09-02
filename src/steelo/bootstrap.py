@@ -10,6 +10,7 @@ from .service_layer import handlers, UnitOfWork, MessageBus, SimulationCheckpoin
 from .domain.models import Environment, PlantGroup
 from .adapters.repositories import JsonRepository, InMemoryRepository, Repository
 from .data.path_resolver import DataPathResolver
+from .data.scrap_config import load_scrap_config
 
 if TYPE_CHECKING:
     from .simulation import SimulationConfig, SimulationRunner
@@ -91,6 +92,8 @@ def bootstrap(
     if not env:
         # Always use config-based initialization
         env = Environment(config=config, tech_switches_csv=tech_switches_csv)
+
+    env.scrap_config = load_scrap_config(Path(__file__).parent.parent.parent / "scrap.yaml")
 
     # Create checkpoint system
     checkpoint_system = SimulationCheckpoint(checkpoint_dir)

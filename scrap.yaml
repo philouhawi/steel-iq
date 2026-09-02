@@ -1,0 +1,9 @@
+# Scrap supplier pricing config.
+#
+# hot_metal_peg_ratio scales the BOF hot_metal unit cost (env.avg_boms["BOF"]["hot_metal"])
+# to derive each scrap Supplier's production_cost_by_year for the upcoming year.
+# Consumed in finalise_iteration() (src/steelo/service_layer/handlers.py, Step 4).
+#
+# Edit this value by hand and rerun the simulation to compare scrap-pricing sensitivity
+# (e.g. 0.95 / 0.90 / 0.85).
+hot_metal_peg_ratio: 0.95

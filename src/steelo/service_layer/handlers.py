@@ -546,16 +546,17 @@ def finalise_iteration(
                 sample_size = getattr(env, "_diag_bof_sample_count", None)
                 # Use BOF hot_metal cost if available, otherwise use hardcoded default
                 if "BOF" in env.avg_boms and "hot_metal" in env.avg_boms["BOF"]:
-                    source_cost = env.avg_boms["BOF"]["hot_metal"]["unit_cost"] * 0.95
+                    source_cost = env.avg_boms["BOF"]["hot_metal"]["unit_cost"] * env.scrap_config.hot_metal_peg_ratio
                     pricing_source = "avg_bom"
                 else:
                     # Fallback to hardcoded value from Excel
                     fallback_cost = env.get_fallback_material_cost(iso3=supplier.location.iso3, technology="BOF")
                     if fallback_cost is not None:
+                        # NOTE: intentionally still hardcoded (out of scope for scrap.yaml / hot_metal_peg_ratio)
                         source_cost = fallback_cost * 0.90  # Apply a discount to reflect scrap value
                         pricing_source = "fallback"
                     else:
-                        # Ultimate fallback if no cost data available
+                        # NOTE: intentionally still hardcoded (out of scope for scrap.yaml / hot_metal_peg_ratio)
                         source_cost = 200.0
                         pricing_source = "default"
                 # Update production cost for the current year

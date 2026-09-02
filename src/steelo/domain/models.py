@@ -49,6 +49,7 @@ from steelo.domain.constants import (
 
 if TYPE_CHECKING:
     from steelo.simulation import SimulationConfig
+    from steelo.data.scrap_config import ScrapConfig
 
 
 class UnknownTechnologyError(KeyError):
@@ -7132,6 +7133,9 @@ class Environment:
 
         # Willingness to pay:
         self.willingness_to_pay: list[WillingnessToPay] = []
+
+        # Scrap supplier pricing config - always set by bootstrap.bootstrap()
+        self.scrap_config: "ScrapConfig" = None  # type: ignore[assignment]
 
         # Furnace group clustering - initialized during AllocationModel.run when clustering is enabled
         self.cluster_mapping: dict[str, list] | None = None  # Maps cluster keys to list of FurnaceGroups
