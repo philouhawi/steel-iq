@@ -67,9 +67,38 @@ All in `feedstock_cost_sensitivities.yaml`:
 | `coking_coal_and_coal_up10` | Coking coal + coal costs, +10% |
 | `coking_coal_and_coal_up20` | Coking coal + coal costs, +20% |
 | `coking_coal_and_coal_up30` | Coking coal + coal costs, +30% |
+| `coking_coal_and_coal_up50` | Coking coal + coal costs, +50% |
+| `coking_coal_and_coal_up75` | Coking coal + coal costs, +75% |
+| `coking_coal_and_coal_up100` | Coking coal + coal costs, +100% |
 | `iron_ore_up5` | Iron ore cost, +5% |
 | `iron_ore_up10` | Iron ore cost, +10% |
 | `iron_ore_up15` | Iron ore cost, +15% |
+| `iron_ore_up25` | Iron ore cost, +25% |
+| `iron_ore_up37_5` | Iron ore cost, +37.5% |
+| `iron_ore_up50` | Iron ore cost, +50% |
+
+Combined scenarios (iron ore and coal/coking coal rising together, coal held at 2x the iron ore rate):
+
+| Scenario name | Iron ore | Coking coal + coal |
+| --- | --- | --- |
+| `combined_iron5_coal10` | +5% | +10% |
+| `combined_iron10_coal20` | +10% | +20% |
+| `combined_iron15_coal30` | +15% | +30% |
+| `combined_iron25_coal50` | +25% | +50% |
+| `combined_iron37_5_coal75` | +37.5% | +75% |
+| `combined_iron50_coal100` | +50% | +100% |
+
+### Carbon price
+
+`carbon_price_multiplier` (optional, default `1.0`) scales every country's
+carbon price series (`Environment.carbon_costs`) for the whole run. Unlike the
+other multipliers it may be `0.0`, which switches carbon costs off entirely
+(furnace-group carbon costs, carbon passed on in traded iron, and plant
+investment decisions). `scenarios/carbon_price_zero.yaml` does exactly that:
+
+```
+run_simulation --cost-scenario scenarios/carbon_price_zero.yaml ...
+```
 
 Add a new entry under `scenarios:` with an `electricity: <multiplier>` line
 under `input_cost_multipliers` to run an electricity-price sensitivity the

@@ -1,0 +1,4 @@
+# All carbon prices set to zero (every country, every year).
+# Removes carbon costs from furnace-group production costs, the trade model and plant investment decisions.
+name: carbon_price_zero
+carbon_price_multiplier: 0.0

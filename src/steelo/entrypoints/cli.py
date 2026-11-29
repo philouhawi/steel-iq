@@ -183,7 +183,8 @@ def run_full_simulation() -> str:
             console.print(
                 f"[green]Cost scenario loaded:[/green] {cost_scenario.name} "
                 f"(input_cost_multipliers={cost_scenario.input_cost_multipliers}, "
-                f"iron_ore_cost_multiplier={cost_scenario.iron_ore_cost_multiplier})"
+                f"iron_ore_cost_multiplier={cost_scenario.iron_ore_cost_multiplier}, "
+                f"carbon_price_multiplier={cost_scenario.carbon_price_multiplier})"
             )
 
         # Setup directories

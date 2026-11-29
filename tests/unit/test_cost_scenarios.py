@@ -5,12 +5,68 @@ import pytest
 from steelo.domain.constants import Year
 from steelo.data.cost_scenarios import (
     CostScenario,
+    apply_carbon_price_multiplier,
     apply_input_cost_multipliers,
     load_cost_scenario,
     select_iron_ore_production_cost,
 )
 
 REPO_SCENARIOS_FILE = Path(__file__).parents[2] / "scenarios" / "feedstock_cost_sensitivities.yaml"
+REPO_CARBON_ZERO_FILE = Path(__file__).parents[2] / "scenarios" / "carbon_price_zero.yaml"
+
+
+def test_carbon_price_multiplier_defaults_to_one(tmp_path):
+    path = tmp_path / "iron_ore_up5.yaml"
+    path.write_text("iron_ore_cost_multiplier: 1.05\n")
+
+    assert load_cost_scenario(path).carbon_price_multiplier == 1.0
+
+
+def test_carbon_price_multiplier_accepts_zero(tmp_path):
+    path = tmp_path / "no_carbon.yaml"
+    path.write_text("carbon_price_multiplier: 0\n")
+
+    assert load_cost_scenario(path).carbon_price_multiplier == 0.0
+
+
+def test_carbon_price_multiplier_rejects_negative(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("carbon_price_multiplier: -0.5\n")
+
+    with pytest.raises(ValueError, match="non-negative number"):
+        load_cost_scenario(path)
+
+
+def test_zero_multiplier_still_rejected_for_input_costs(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("input_cost_multipliers:\n  coal: 0\n")
+
+    with pytest.raises(ValueError, match="positive number"):
+        load_cost_scenario(path)
+
+
+def test_apply_carbon_price_multiplier_zeroes_all_series():
+    costs = {"DEU": {Year(2026): 61.3, Year(2027): 30.0}, "CAN": {Year(2026): 58.95}}
+
+    assert apply_carbon_price_multiplier(costs, 0.0) == {
+        "DEU": {Year(2026): 0.0, Year(2027): 0.0},
+        "CAN": {Year(2026): 0.0},
+    }
+
+
+def test_apply_carbon_price_multiplier_one_returns_input_unchanged():
+    costs = {"DEU": {Year(2026): 61.3}}
+
+    assert apply_carbon_price_multiplier(costs, 1.0) is costs
+
+
+def test_repo_carbon_price_zero_file():
+    scenario = load_cost_scenario(REPO_CARBON_ZERO_FILE)
+
+    assert scenario.name == "carbon_price_zero"
+    assert scenario.carbon_price_multiplier == 0.0
+    assert scenario.input_cost_multipliers == {}
+    assert scenario.iron_ore_cost_multiplier == 1.0
 
 
 def test_load_cost_scenario_parses_valid_file(tmp_path):
@@ -106,21 +162,52 @@ def test_load_cost_scenario_rejects_unknown_name(tmp_path):
         load_cost_scenario(path, name="does_not_exist")
 
 
-def test_repo_feedstock_cost_sensitivities_file_defines_all_six_scenarios():
+def test_repo_feedstock_cost_sensitivities_file_defines_coal_only_scenarios():
     expected = {
         "coking_coal_and_coal_up10": {"coking_coal": 1.10, "coal": 1.10},
         "coking_coal_and_coal_up20": {"coking_coal": 1.20, "coal": 1.20},
         "coking_coal_and_coal_up30": {"coking_coal": 1.30, "coal": 1.30},
+        "coking_coal_and_coal_up50": {"coking_coal": 1.50, "coal": 1.50},
+        "coking_coal_and_coal_up75": {"coking_coal": 1.75, "coal": 1.75},
+        "coking_coal_and_coal_up100": {"coking_coal": 2.00, "coal": 2.00},
     }
     for name, multipliers in expected.items():
         scenario = load_cost_scenario(REPO_SCENARIOS_FILE, name=name)
         assert scenario.input_cost_multipliers == pytest.approx(multipliers)
         assert scenario.iron_ore_cost_multiplier == 1.0
 
-    for name, multiplier in [("iron_ore_up5", 1.05), ("iron_ore_up10", 1.10), ("iron_ore_up15", 1.15)]:
+
+def test_repo_feedstock_cost_sensitivities_file_defines_iron_ore_only_scenarios():
+    expected = {
+        "iron_ore_up5": 1.05,
+        "iron_ore_up10": 1.10,
+        "iron_ore_up15": 1.15,
+        "iron_ore_up25": 1.25,
+        "iron_ore_up37_5": 1.375,
+        "iron_ore_up50": 1.50,
+    }
+    for name, multiplier in expected.items():
         scenario = load_cost_scenario(REPO_SCENARIOS_FILE, name=name)
         assert scenario.input_cost_multipliers == {}
         assert scenario.iron_ore_cost_multiplier == pytest.approx(multiplier)
+
+
+def test_repo_feedstock_cost_sensitivities_file_defines_combined_scenarios():
+    # (iron ore multiplier, coal/coking-coal multiplier) -- coal held at 2x the iron ore bump.
+    expected = {
+        "combined_iron5_coal10": (1.05, 1.10),
+        "combined_iron10_coal20": (1.10, 1.20),
+        "combined_iron15_coal30": (1.15, 1.30),
+        "combined_iron25_coal50": (1.25, 1.50),
+        "combined_iron37_5_coal75": (1.375, 1.75),
+        "combined_iron50_coal100": (1.50, 2.00),
+    }
+    for name, (iron_multiplier, coal_multiplier) in expected.items():
+        scenario = load_cost_scenario(REPO_SCENARIOS_FILE, name=name)
+        assert scenario.iron_ore_cost_multiplier == pytest.approx(iron_multiplier)
+        assert scenario.input_cost_multipliers == pytest.approx(
+            {"coking_coal": coal_multiplier, "coal": coal_multiplier}
+        )
 
 
 def test_apply_input_cost_multipliers_scales_only_named_commodities():

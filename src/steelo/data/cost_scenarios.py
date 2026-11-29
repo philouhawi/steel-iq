@@ -26,6 +26,8 @@ class CostScenario:
     name: str
     input_cost_multipliers: dict[str, float] = field(default_factory=dict)
     iron_ore_cost_multiplier: float = 1.0
+    # Scales every country's carbon price series (Environment.carbon_costs). 0.0 switches carbon costs off.
+    carbon_price_multiplier: float = 1.0
 
 
 def load_cost_scenario(path: Path, name: str | None = None) -> CostScenario:
@@ -51,9 +53,11 @@ def load_cost_scenario(path: Path, name: str | None = None) -> CostScenario:
           iron_ore_up5:
             iron_ore_cost_multiplier: 1.05
 
-    In both shapes, `input_cost_multipliers` and `iron_ore_cost_multiplier` are optional;
-    a commodity not listed is left unchanged, and `iron_ore_cost_multiplier` defaults to
-    1.0 (no change).
+    In both shapes, `input_cost_multipliers`, `iron_ore_cost_multiplier` and
+    `carbon_price_multiplier` are optional; a commodity not listed is left unchanged, and
+    both scalar multipliers default to 1.0 (no change). `carbon_price_multiplier` scales
+    all countries' carbon prices and, unlike the other multipliers, may be 0.0 (carbon
+    costs switched off).
 
     Args:
         path: Path to the YAML file.
@@ -90,6 +94,7 @@ def _parse_scenario_entry(entry: object, default_name: str, path: Path) -> CostS
     name = entry.get("name", default_name)
     input_cost_multipliers = entry.get("input_cost_multipliers", {}) or {}
     iron_ore_cost_multiplier = entry.get("iron_ore_cost_multiplier", 1.0)
+    carbon_price_multiplier = entry.get("carbon_price_multiplier", 1.0)
 
     if not isinstance(input_cost_multipliers, dict):
         raise ValueError(
@@ -98,18 +103,32 @@ def _parse_scenario_entry(entry: object, default_name: str, path: Path) -> CostS
     for commodity, multiplier in input_cost_multipliers.items():
         _validate_multiplier(multiplier, f"input_cost_multipliers.{commodity}", path)
     _validate_multiplier(iron_ore_cost_multiplier, "iron_ore_cost_multiplier", path)
+    _validate_multiplier(carbon_price_multiplier, "carbon_price_multiplier", path, allow_zero=True)
 
     return CostScenario(
         name=name,
         input_cost_multipliers={k: float(v) for k, v in input_cost_multipliers.items()},
         iron_ore_cost_multiplier=float(iron_ore_cost_multiplier),
+        carbon_price_multiplier=float(carbon_price_multiplier),
     )
 
 
-def _validate_multiplier(value: object, field_name: str, path: Path) -> None:
+def _validate_multiplier(value: object, field_name: str, path: Path, allow_zero: bool = False) -> None:
     # bool is a subclass of int, so isinstance(True, (int, float)) is True - exclude it explicitly.
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise ValueError(f"'{field_name}' in {path} must be a positive number, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"'{field_name}' in {path} must be a number, got {value!r}")
+    if value < 0 or (value == 0 and not allow_zero):
+        qualifier = "a non-negative" if allow_zero else "a positive"
+        raise ValueError(f"'{field_name}' in {path} must be {qualifier} number, got {value!r}")
+
+
+def apply_carbon_price_multiplier(
+    carbon_costs: dict[str, dict["Year", float]], multiplier: float
+) -> dict[str, dict["Year", float]]:
+    """Scale every country's carbon price series by `multiplier` (1.0 = unchanged, 0.0 = no carbon costs)."""
+    if multiplier == 1.0:
+        return carbon_costs
+    return {iso3: {year: price * multiplier for year, price in series.items()} for iso3, series in carbon_costs.items()}
 
 
 def apply_input_cost_multipliers(costs: dict[str, float], multipliers: dict[str, float]) -> dict[str, float]:

@@ -348,6 +348,12 @@ def bootstrap_simulation(
             return normalised
 
         env.carbon_costs = {iso3: _normalise_cost_series(series) for iso3, series in env.carbon_costs.items()}
+        if config.cost_scenario is not None:
+            from .data.cost_scenarios import apply_carbon_price_multiplier
+
+            env.carbon_costs = apply_carbon_price_multiplier(
+                env.carbon_costs, config.cost_scenario.carbon_price_multiplier
+            )
         env.initiate_input_costs(input_costs_list=repository_json.input_costs.list())
         env.initiate_dynamic_feedstocks(feedstocks=repository_json.primary_feedstocks.list())
         env.initiate_techno_economic_details(capex_list=repository_json.capex.list())
