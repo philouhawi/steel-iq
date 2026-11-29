@@ -22,6 +22,8 @@ build_scrap_dominant_subset = plot_subset_cost_curves.build_scrap_dominant_subse
 build_furnace_group_enrichment = plot_subset_cost_curves.build_furnace_group_enrichment
 compute_source_co2_per_tonne = plot_subset_cost_curves.compute_source_co2_per_tonne
 compute_feedstock_co2_per_tonne = plot_subset_cost_curves.compute_feedstock_co2_per_tonne
+compute_upstream_fixed_costs_per_tonne = plot_subset_cost_curves.compute_upstream_fixed_costs_per_tonne
+apply_upstream_fixed_costs = plot_subset_cost_curves.apply_upstream_fixed_costs
 slugify = plot_subset_cost_curves.slugify
 plot_per_geography = plot_subset_cost_curves.plot_per_geography
 main = plot_subset_cost_curves.main
@@ -834,3 +836,181 @@ def test_main_no_tm_folder_omits_feedstock_co2_columns(tmp_path: Path):
     enriched = pd.read_csv(csv_path, index_col="furnace_group_id")
     assert "CO2_feedstock_per_t" not in enriched.columns
     assert "CO2_total_per_t" not in enriched.columns
+
+
+# --- upstream ironmaking FOPEX / debt / secondary-output credits -------------------------
+
+
+def _cost_row(fg, production, fopex, debt, secout, upc=500.0, technology="BF", **kw):
+    return _row(
+        furnace_group_id=fg,
+        technology=technology,
+        production=production,
+        unit_fopex=fopex,
+        unit_debt_repayment=debt,
+        unit_secondary_output_costs=secout,
+        unit_production_cost=upc,
+        **kw,
+    )
+
+
+def test_compute_upstream_fixed_costs_worked_example():
+    df = pd.DataFrame(
+        [
+            _cost_row("BF1", 1000.0, fopex=100.0, debt=40.0, secout=-50.0),
+            _cost_row("BF2", 500.0, fopex=80.0, debt=20.0, secout=-40.0),
+            _cost_row("BOF1", 1000.0, fopex=80.0, debt=20.0, secout=10.0, technology="BOF"),
+        ]
+    )
+    tm = pd.DataFrame(
+        [
+            _tm_row(commodity="hot_metal", source_id="BF1", destination_id="BOF1", allocated_volume=600.0),
+            _tm_row(commodity="pig_iron", source_id="BF2", destination_id="BOF1", allocated_volume=200.0),
+        ]
+    )
+    up = compute_upstream_fixed_costs_per_tonne(df, tm, 2050)
+    # (600*100 + 200*80)/1000 = 76; (600*40 + 200*20)/1000 = 28; (600*-50 + 200*-40)/1000 = -38
+    assert up.loc["BOF1", "UPSTREAM_FOPEX"] == pytest.approx(76.0)
+    assert up.loc["BOF1", "UPSTREAM_DEBT"] == pytest.approx(28.0)
+    assert up.loc["BOF1", "UPSTREAM_SECOUT"] == pytest.approx(-38.0)
+    assert up.loc["BOF1", "UPSTREAM_total"] == pytest.approx(66.0)
+    # suppliers buy nothing from other furnace groups -> 0, not NaN
+    assert up.loc["BF1", "UPSTREAM_total"] == pytest.approx(0.0)
+
+
+def test_compute_upstream_fixed_costs_ignores_supplier_and_demand_center_rows():
+    df = pd.DataFrame([_cost_row("EAF1", 1000.0, fopex=90.0, debt=10.0, secout=5.0, technology="EAF")])
+    tm = pd.DataFrame(
+        [
+            _tm_row(commodity="scrap", source_type="Supplier", source_id="S1", destination_id="EAF1"),
+            _tm_row(commodity="steel", source_id="EAF1", destination_type="DemandCenter", destination_id="DEU"),
+        ]
+    )
+    up = compute_upstream_fixed_costs_per_tonne(df, tm, 2050)
+    assert up.loc["EAF1", "UPSTREAM_total"] == pytest.approx(0.0)
+
+
+def test_compute_upstream_fixed_costs_missing_supplier_contributes_nothing():
+    df = pd.DataFrame(
+        [
+            _cost_row("BF1", 1000.0, fopex=100.0, debt=40.0, secout=-50.0),
+            _cost_row("BOF1", 1000.0, fopex=80.0, debt=20.0, secout=10.0, technology="BOF"),
+        ]
+    )
+    tm = pd.DataFrame(
+        [
+            _tm_row(commodity="hot_metal", source_id="BF1", destination_id="BOF1", allocated_volume=500.0),
+            _tm_row(commodity="hot_metal", source_id="GHOST", destination_id="BOF1", allocated_volume=300.0),
+        ]
+    )
+    up = compute_upstream_fixed_costs_per_tonne(df, tm, 2050)
+    assert up.loc["BOF1", "UPSTREAM_total"] == pytest.approx(500.0 * (100 + 40 - 50) / 1000)
+
+
+def test_compute_upstream_fixed_costs_zero_production_destination_is_nan():
+    df = pd.DataFrame(
+        [
+            _cost_row("BF1", 1000.0, fopex=100.0, debt=40.0, secout=-50.0),
+            _cost_row("BOF1", 0.0, fopex=80.0, debt=20.0, secout=10.0, technology="BOF"),
+        ]
+    )
+    tm = pd.DataFrame([_tm_row(commodity="hot_metal", source_id="BF1", destination_id="BOF1")])
+    up = compute_upstream_fixed_costs_per_tonne(df, tm, 2050)
+    assert pd.isna(up.loc["BOF1", "UPSTREAM_total"])
+
+
+def test_compute_upstream_fixed_costs_missing_columns_returns_empty():
+    df = pd.DataFrame([_row(furnace_group_id="BOF1")])
+    tm = pd.DataFrame([_tm_row()])
+    assert compute_upstream_fixed_costs_per_tonne(df, tm, 2050).empty
+
+
+def test_apply_upstream_fixed_costs_adds_to_cost_only_for_year_and_producing_rows():
+    df = pd.DataFrame(
+        [
+            _cost_row("BOF1", 1000.0, 80.0, 20.0, 10.0, upc=450.0, technology="BOF", feedstock="hot_metal"),
+            _cost_row("BOF1", 1000.0, 80.0, 20.0, 10.0, upc=450.0, technology="BOF", feedstock="scrap"),
+            _cost_row("BOF2", 0.0, 80.0, 20.0, 10.0, upc=0.0, technology="BOF"),
+            {**_cost_row("BOF1", 1000.0, 80.0, 20.0, 10.0, upc=450.0, technology="BOF"), "year": 2049},
+        ]
+    )
+    upstream = pd.DataFrame(
+        {
+            "UPSTREAM_FOPEX": [70.0, 70.0],
+            "UPSTREAM_DEBT": [30.0, 30.0],
+            "UPSTREAM_SECOUT": [-40.0, -40.0],
+            "UPSTREAM_total": [60.0, 60.0],
+        },
+        index=pd.Index(["BOF1", "BOF2"], name="furnace_group_id"),
+    )
+    out = apply_upstream_fixed_costs(df, upstream, 2050)
+    # idle row (cost 0) and the other year's row are untouched
+    assert list(out["unit_production_cost"]) == [510.0, 510.0, 0.0, 450.0]
+    assert list(out["unit_production_cost_model"]) == [450.0, 450.0, 0.0, 450.0]
+    assert df["unit_production_cost"].iloc[0] == 450.0  # input not mutated
+
+
+def test_main_adds_upstream_costs_to_steel_curve_and_csv(tmp_path: Path):
+    run_dir = tmp_path / "sim_20260101_000004"
+    run_dir.mkdir()
+    year = 2050
+    output_csv = run_dir / "post_processed_2026-01-01_00-04.csv"
+    base = {"year": year, "iso3": "DEU", "country": "Germany", "region": "Europe", "capacity": 1000.0}
+    pd.DataFrame(
+        [
+            {
+                **base,
+                "furnace_group_id": "SRC1",
+                "product": "iron",
+                "technology": "BF",
+                "production": 1000.0,
+                "unit_production_cost": 380.0,
+                "unit_fopex": 110.0,
+                "unit_debt_repayment": 40.0,
+                "unit_secondary_output_costs": -50.0,
+            },
+            {
+                **base,
+                "furnace_group_id": "DST1",
+                "product": "steel",
+                "technology": "BOF",
+                "production": 1000.0,
+                "unit_production_cost": 440.0,
+                "unit_fopex": 85.0,
+                "unit_debt_repayment": 25.0,
+                "unit_secondary_output_costs": 10.0,
+            },
+        ]
+    ).to_csv(output_csv, index=False)
+    (run_dir / "TM").mkdir()
+    pd.DataFrame(
+        [_tm_row(commodity="hot_metal", source_id="SRC1", destination_id="DST1", allocated_volume=800.0)]
+    ).to_csv(run_dir / "TM" / f"steel_trade_allocations_{year}.csv", index=False)
+
+    main(str(output_csv), None, str(tmp_path / "does_not_exist.csv"))
+
+    folder = run_dir / "cost_curves" / "fossil_unabated" / "country"
+    steel = pd.read_csv(folder / f"supply_curve_steel_fossil_unabated_germany_{year}.csv", index_col="furnace_group_id")
+    # 800 t hot metal x (110 + 40 - 50) / 1000 t steel = 80 USD/t
+    assert steel.loc["DST1", "UPSTREAM_total"] == pytest.approx(80.0)
+    assert steel.loc["DST1", "production_cost_model"] == pytest.approx(440.0)
+    assert steel.loc["DST1", "production_cost"] == pytest.approx(520.0)
+    iron = pd.read_csv(folder / f"supply_curve_iron_fossil_unabated_germany_{year}.csv", index_col="furnace_group_id")
+    assert iron.loc["SRC1", "production_cost"] == pytest.approx(380.0)  # iron curve unchanged
+
+
+def test_main_years_argument_plots_requested_years(tmp_path: Path):
+    run_dir = tmp_path / "sim_20260101_000005"
+    run_dir.mkdir()
+    output_csv = run_dir / "post_processed_2026-01-01_00-05.csv"
+    frames = []
+    for y in (2049, 2050):
+        _write_trade_post_processed_csv(output_csv, y)
+        frames.append(pd.read_csv(output_csv))
+    pd.concat(frames).to_csv(output_csv, index=False)
+
+    main(str(output_csv), None, str(tmp_path / "does_not_exist.csv"), years=[2049, 2050])
+
+    folder = run_dir / "cost_curves" / "fossil_unabated" / "country"
+    assert (folder / "supply_curve_steel_fossil_unabated_germany_2049.csv").is_file()
+    assert (folder / "supply_curve_steel_fossil_unabated_germany_2050.csv").is_file()

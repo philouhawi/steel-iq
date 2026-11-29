@@ -22,3 +22,64 @@ scenarios:
 
   iron_ore_up15:
     iron_ore_cost_multiplier: 1.15
+
+  coking_coal_and_coal_up50:
+    input_cost_multipliers:
+      coking_coal: 1.50
+      coal: 1.50
+
+  coking_coal_and_coal_up75:
+    input_cost_multipliers:
+      coking_coal: 1.75
+      coal: 1.75
+
+  coking_coal_and_coal_up100:
+    input_cost_multipliers:
+      coking_coal: 2.00
+      coal: 2.00
+
+  iron_ore_up25:
+    iron_ore_cost_multiplier: 1.25
+
+  iron_ore_up37_5:
+    iron_ore_cost_multiplier: 1.375
+
+  iron_ore_up50:
+    iron_ore_cost_multiplier: 1.50
+
+  # Combined scenarios: iron ore and coal/coking coal rising together, coal at 2x the iron ore rate.
+  combined_iron5_coal10:
+    input_cost_multipliers:
+      coking_coal: 1.10
+      coal: 1.10
+    iron_ore_cost_multiplier: 1.05
+
+  combined_iron10_coal20:
+    input_cost_multipliers:
+      coking_coal: 1.20
+      coal: 1.20
+    iron_ore_cost_multiplier: 1.10
+
+  combined_iron15_coal30:
+    input_cost_multipliers:
+      coking_coal: 1.30
+      coal: 1.30
+    iron_ore_cost_multiplier: 1.15
+
+  combined_iron25_coal50:
+    input_cost_multipliers:
+      coking_coal: 1.50
+      coal: 1.50
+    iron_ore_cost_multiplier: 1.25
+
+  combined_iron37_5_coal75:
+    input_cost_multipliers:
+      coking_coal: 1.75
+      coal: 1.75
+    iron_ore_cost_multiplier: 1.375
+
+  combined_iron50_coal100:
+    input_cost_multipliers:
+      coking_coal: 2.00
+      coal: 2.00
+    iron_ore_cost_multiplier: 1.50
