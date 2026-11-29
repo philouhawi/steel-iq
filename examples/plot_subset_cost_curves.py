@@ -46,6 +46,22 @@ so a BOF sourcing pig_iron from a CCS-equipped BF now genuinely differs from one
 sourcing from a conventional BF. `CO2_total_per_t` = direct + indirect +
 feedstock. See compute_feedstock_co2_per_tonne below for the full explanation.
 
+Upstream ironmaking costs: the model's own `unit_production_cost` for a steel furnace
+group prices purchased hot metal / pig iron / DRI / HBI at the SUPPLIER's variable cost
+(+ carbon + transport + tariffs) only -- the supplier's FOPEX, debt repayment and
+secondary-output adjustments (BF gas / COG / slag credits) are never passed downstream
+(TM_PAM_connector.propage_cost_forward_by_layers_and_normalize). So a BOF's model cost is
+NOT an integrated BF-BOF cost. This script adds them back (see
+compute_upstream_fixed_costs_per_tonne / apply_upstream_fixed_costs), attributed to the
+specific upstream furnace group(s) per TM/steel_trade_allocations_<year>.csv, so steel
+curves show integrated BF-BOF (and DRI-EAF) costs comparable to scrap-EAF. The unadjusted
+model cost is kept in the CSV export as `production_cost_model`, the added amount as
+`UPSTREAM_FOPEX` / `UPSTREAM_DEBT` / `UPSTREAM_SECOUT` / `UPSTREAM_total`. Carbon costs
+are not touched. Iron curves are unaffected (BF/DRI buy no metallic charge from other
+furnace groups).
+
+By default only the run's last year is plotted; pass `--years 2026 2027` to choose.
+
 See docs/user_guide/running_simulations_locally.md for more on running simulations.
 (On Windows, if data preparation fails with a UnicodeEncodeError from a `console.print`
 call, set `PYTHONUTF8=1` before running — see plan notes; this is an unrelated
@@ -187,6 +203,18 @@ SUBSIDY_FINE_GRAINED_COLUMNS = {
     "SUBSIDY_electricity": "unit_subsidy_electricity",
     "SUBSIDY_hydrogen": "unit_subsidy_hydrogen",
 }
+
+# Supplier cost components that the model does NOT pass downstream with purchased metallic
+# charge (only vopex + carbon + transport/tariff are propagated), added back per destination
+# by compute_upstream_fixed_costs_per_tonne. Output label -> post-processed source column
+# (per tonne of the SUPPLIER's own production).
+UPSTREAM_COST_COLUMNS = {
+    "UPSTREAM_FOPEX": "unit_fopex",
+    "UPSTREAM_DEBT": "unit_debt_repayment",
+    "UPSTREAM_SECOUT": "unit_secondary_output_costs",
+}
+UPSTREAM_TOTAL_COLUMN = "UPSTREAM_total"
+MODEL_COST_COLUMN = "unit_production_cost_model"
 
 
 # Fossil reductants for DRI. Confirmed against a real 2025 simulation run that
@@ -453,6 +481,96 @@ def compute_feedstock_co2_per_tonne(
     return embodied_total / safe_production.reindex(all_fg_ids)
 
 
+def compute_upstream_fixed_costs_per_tonne(
+    full_post_processed_df: pd.DataFrame,
+    tm_allocations_df: pd.DataFrame,
+    year: int,
+) -> pd.DataFrame:
+    """DataFrame indexed by furnace_group_id (the CONSUMING furnace group), one column per
+    UPSTREAM_COST_COLUMNS label plus UPSTREAM_TOTAL_COLUMN: the supplier FOPEX, debt
+    repayment and secondary-output adjustment (BF gas / COG / slag credits, negative =
+    revenue) embodied in the metallic charge a furnace group bought from other furnace
+    groups, in USD per tonne of the consumer's OWN production, for `year`.
+
+    These are exactly the supplier cost components the model does not propagate downstream
+    (it passes on supplier vopex + carbon + transport/tariff only), so adding UPSTREAM_total
+    to a BOF's unit_production_cost gives an integrated BF-BOF cost.
+
+    Attribution uses TM/steel_trade_allocations_<year>.csv: each Plant-FurnaceGroup ->
+    Plant-FurnaceGroup metallic-charge row contributes allocated_volume x the supplier's
+    per-tonne cost component. Single hop only (suppliers of hot metal / DRI buy no
+    metallic charge from other furnace groups themselves).
+
+    MUST be called with the FULL, unfiltered post-processed dataframe -- suppliers can be
+    in a different country/region than the consumer (same reason as
+    compute_feedstock_co2_per_tonne).
+
+    Edge cases:
+    - Consumer with no qualifying purchases (e.g. 100% scrap-fed): 0.0, not NaN.
+    - A supplier whose own cost component is unavailable contributes nothing to that
+      component (skipped, not NaN-propagated) -- these are additive adjustments, and a
+      missing supplier value must not knock the consumer off the curve.
+    - Consumer's own production <= 0 / missing: NaN (divide-by-zero guard); such idle
+      furnace groups have unit_production_cost == 0 and are not plotted anyway.
+    - Required columns missing: empty DataFrame.
+    """
+    tm_required = {"commodity", "source_type", "source_id", "destination_type", "destination_id", "allocated_volume"}
+    required = {"furnace_group_id", "year", "production"}
+    if not required.issubset(full_post_processed_df.columns) or not tm_required.issubset(tm_allocations_df.columns):
+        return pd.DataFrame()
+
+    year_df = full_post_processed_df[full_post_processed_df["year"] == year]
+    if year_df.empty:
+        return pd.DataFrame()
+    all_fg_ids = year_df["furnace_group_id"].unique()
+
+    present = {label: col for label, col in UPSTREAM_COST_COLUMNS.items() if col in year_df.columns}
+    supplier_costs = year_df.groupby("furnace_group_id")[list(dict.fromkeys(present.values()))].first()
+
+    rows = tm_allocations_df[
+        (tm_allocations_df["source_type"] == TM_FURNACE_GROUP_ENDPOINT_TYPE)
+        & (tm_allocations_df["destination_type"] == TM_FURNACE_GROUP_ENDPOINT_TYPE)
+        & (tm_allocations_df["commodity"].isin(METALLIC_CHARGE_FEEDSTOCKS))
+    ]
+
+    production = year_df.groupby("furnace_group_id")["production"].first()
+    safe_production = production.where(production > 0).reindex(all_fg_ids)
+
+    result = pd.DataFrame(index=pd.Index(all_fg_ids, name="furnace_group_id"))
+    for label, col in present.items():
+        contribution = rows["allocated_volume"] * rows["source_id"].map(supplier_costs[col])
+        by_destination = contribution.groupby(rows["destination_id"]).sum()  # skipna: missing supplier -> 0
+        result[label] = by_destination.reindex(all_fg_ids, fill_value=0.0).values / safe_production.values
+    result[UPSTREAM_TOTAL_COLUMN] = result[list(present)].sum(axis=1, min_count=1) if present else float("nan")
+    return result
+
+
+def apply_upstream_fixed_costs(df: pd.DataFrame, upstream: pd.DataFrame, year: int) -> pd.DataFrame:
+    """Copy of `df` where, for rows of `year`, UPSTREAM_TOTAL_COLUMN is added to
+    unit_production_cost (the original is kept as MODEL_COST_COLUMN) and the UPSTREAM_*
+    columns are attached per furnace group for the CSV export.
+
+    Only rows with unit_production_cost > 0 are adjusted -- idle furnace groups (cost 0)
+    must stay off the curve. Furnace groups absent from `upstream` (or NaN) get +0.
+    """
+    out = df.copy()
+    if MODEL_COST_COLUMN not in out.columns:
+        out[MODEL_COST_COLUMN] = out["unit_production_cost"]
+    if upstream.empty:
+        return out
+
+    in_year = out["year"] == year
+    for col in upstream.columns:
+        if col not in out.columns:
+            out[col] = float("nan")
+        out.loc[in_year, col] = out.loc[in_year, "furnace_group_id"].map(upstream[col]).values
+
+    add = out.loc[in_year, UPSTREAM_TOTAL_COLUMN].fillna(0.0)
+    producing = out.loc[in_year, "unit_production_cost"] > 0
+    out.loc[in_year, "unit_production_cost"] = out.loc[in_year, "unit_production_cost"] + add.where(producing, 0.0)
+    return out
+
+
 def build_furnace_group_enrichment(
     raw_geo_df: pd.DataFrame, year: int, feedstock_co2_per_t: pd.Series | None = None
 ) -> pd.DataFrame:
@@ -485,12 +603,27 @@ def build_furnace_group_enrichment(
     top_level_source_columns = [c for c in TOP_LEVEL_COST_COLUMNS.values() if c in year_df.columns]
     emissions_source_columns = [c for c in EMISSIONS_PER_TONNE_COLUMNS.values() if c in year_df.columns]
     production_column = ["production"] if "production" in year_df.columns else []
+    upstream_columns = [
+        c for c in [MODEL_COST_COLUMN, *UPSTREAM_COST_COLUMNS, UPSTREAM_TOTAL_COLUMN] if c in year_df.columns
+    ]
     scalar_columns = list(
-        dict.fromkeys(identifier_columns + top_level_source_columns + emissions_source_columns + production_column)
+        dict.fromkeys(
+            identifier_columns
+            + top_level_source_columns
+            + emissions_source_columns
+            + production_column
+            + upstream_columns
+        )
     )
     scalars = year_df.groupby("furnace_group_id")[scalar_columns].first()
 
     result = scalars[identifier_columns].copy()
+    if MODEL_COST_COLUMN in scalars.columns:
+        # production_cost (from the caller) includes UPSTREAM_total; this is the model's own value.
+        result["production_cost_model"] = scalars[MODEL_COST_COLUMN]
+    for label in [*UPSTREAM_COST_COLUMNS, UPSTREAM_TOTAL_COLUMN]:
+        if label in scalars.columns:
+            result[label] = scalars[label]
     for label, csv_col in TOP_LEVEL_COST_COLUMNS.items():
         if csv_col in scalars.columns:
             result[label] = scalars[csv_col]
@@ -626,12 +759,15 @@ def main(
     csv_path: str,
     output_dir: str | None = None,
     mapping_csv_path: str | None = str(DEFAULT_MAPPING_CSV),
+    years: list[int] | None = None,
 ) -> None:
     """`output_dir` defaults to the post-processed CSV's own directory, so
     `cost_curves/` lands as a sibling of `post_processed_<timestamp>.csv` inside
     that simulation run's own output folder (e.g. next to its `TM/`/`plots/`/
     `data/` subfolders) rather than a separate fixed location. Pass an explicit
     `output_dir` to redirect elsewhere.
+
+    `years` defaults to the run's last year only.
     """
     output_df = pd.read_csv(csv_path)
     if output_dir is None:
@@ -639,24 +775,8 @@ def main(
     plot_paths = PlotPaths(plots_dir=Path(output_dir))
     plotter = SteelPlotter(config=PlotConfig(), plot_paths=plot_paths)
 
-    year = int(output_df["year"].max())
-
-    # TM/steel_trade_allocations_<year>.csv is a sibling of post_processed_*.csv
-    # inside the same sim_<timestamp>/ folder. Computed ONCE here against the
-    # FULL unfiltered output_df (never a geography-filtered subset -- suppliers
-    # can be cross-border) and threaded down to every plot_per_geography call.
-    # Missing/unreadable file -> graceful degradation: columns simply omitted.
-    feedstock_co2_per_t: pd.Series | None = None
-    tm_path = Path(csv_path).resolve().parent / "TM" / f"steel_trade_allocations_{year}.csv"
-    if tm_path.is_file():
-        try:
-            tm_df = pd.read_csv(tm_path)
-            feedstock_co2_per_t = compute_feedstock_co2_per_tonne(output_df, tm_df, year)
-        except Exception as exc:
-            print(f"Could not compute feedstock CO2 from {tm_path}: {exc}")
-            feedstock_co2_per_t = None
-    else:
-        print(f"No TM allocations file at {tm_path}; CO2_feedstock_per_t/CO2_total_per_t will be omitted.")
+    if not years:
+        years = [int(output_df["year"].max())]
 
     subsets = {
         "fossil_unabated": build_fossil_subset,
@@ -671,28 +791,69 @@ def main(
         region_columns = apply_region_mappings(output_df, Path(mapping_csv_path), MAPPING_COLUMN_MAP)
         geo_columns = geo_columns + tuple(region_columns)
 
-    for product_type in ("steel", "iron"):
-        for label, build_subset in subsets.items():
-            subset_df = build_subset(output_df, year)
-            if subset_df.empty:
-                print(f"No {label} data for {product_type} in {year}; skipping.")
-                continue
-            for geo_column in geo_columns:
-                written = plot_per_geography(
-                    plotter, subset_df, product_type, year, geo_column, label, feedstock_co2_per_t=feedstock_co2_per_t
-                )
-                print(f"Wrote {len(written)} {label}/{geo_column} charts for {product_type} {year}")
+    for year in years:
+        # TM/steel_trade_allocations_<year>.csv is a sibling of post_processed_*.csv
+        # inside the same sim_<timestamp>/ folder. Both feedstock CO2 and upstream
+        # costs are computed ONCE per year against the FULL unfiltered output_df
+        # (never a geography-filtered subset -- suppliers can be cross-border).
+        # Missing/unreadable file -> graceful degradation: CO2 columns omitted and
+        # steel costs left at the model's own (non-integrated) values.
+        feedstock_co2_per_t: pd.Series | None = None
+        year_df = output_df
+        tm_path = Path(csv_path).resolve().parent / "TM" / f"steel_trade_allocations_{year}.csv"
+        if tm_path.is_file():
+            try:
+                tm_df = pd.read_csv(tm_path)
+                feedstock_co2_per_t = compute_feedstock_co2_per_tonne(output_df, tm_df, year)
+                upstream = compute_upstream_fixed_costs_per_tonne(output_df, tm_df, year)
+                year_df = apply_upstream_fixed_costs(output_df, upstream, year)
+            except Exception as exc:
+                print(f"Could not use TM allocations from {tm_path}: {exc}")
+                feedstock_co2_per_t = None
+                year_df = output_df
+        else:
+            print(
+                f"No TM allocations file at {tm_path}; CO2_feedstock_per_t/CO2_total_per_t omitted and "
+                "upstream ironmaking FOPEX/debt/credits NOT added to steel costs."
+            )
+
+        for product_type in ("steel", "iron"):
+            for label, build_subset in subsets.items():
+                subset_df = build_subset(year_df, year)
+                if subset_df.empty:
+                    print(f"No {label} data for {product_type} in {year}; skipping.")
+                    continue
+                for geo_column in geo_columns:
+                    written = plot_per_geography(
+                        plotter,
+                        subset_df,
+                        product_type,
+                        year,
+                        geo_column,
+                        label,
+                        feedstock_co2_per_t=feedstock_co2_per_t,
+                    )
+                    print(f"Wrote {len(written)} {label}/{geo_column} charts for {product_type} {year}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    cli_args = sys.argv[1:]
+    cli_years: list[int] | None = None
+    if "--years" in cli_args:
+        idx = cli_args.index("--years")
+        cli_years = [int(y) for y in cli_args[idx + 1 :]]
+        cli_args = cli_args[:idx]
+    if not cli_args:
         print(
-            "Usage: python plot_subset_cost_curves.py <post_processed_csv_path> [output_dir] [region_mapping_csv_path]\n"
-            "  output_dir defaults to the CSV's own directory (cost_curves/ saved next to it)."
+            "Usage: python plot_subset_cost_curves.py <post_processed_csv_path> [output_dir] "
+            "[region_mapping_csv_path] [--years 2026 2027 ...]\n"
+            "  output_dir defaults to the CSV's own directory (cost_curves/ saved next to it).\n"
+            "  --years defaults to the run's last year."
         )
         sys.exit(1)
     main(
-        sys.argv[1],
-        sys.argv[2] if len(sys.argv) > 2 else None,
-        sys.argv[3] if len(sys.argv) > 3 else str(DEFAULT_MAPPING_CSV),
+        cli_args[0],
+        cli_args[1] if len(cli_args) > 1 and cli_args[1] else None,
+        cli_args[2] if len(cli_args) > 2 else str(DEFAULT_MAPPING_CSV),
+        years=cli_years,
     )
