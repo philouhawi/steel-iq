@@ -62,6 +62,14 @@ furnace groups).
 
 By default only the run's last year is plotted; pass `--years 2026 2027` to choose.
 
+Pass `--utilisation 0.75` to spread each furnace group's annual FOPEX and debt repayment
+(own and upstream) over 0.75 x capacity instead of its simulated production, removing
+utilisation differences as a cost driver. Output goes to `fixed_utilisation_0.75/`.
+Pass `--min-utilisation 0.75` instead to move only furnace groups below 0.75 up to it (those
+above keep their simulated utilisation) and to add idle furnace groups at 0.75, with their
+non-fixed costs assumed from producing peers (see impute_idle_furnace_groups). Output goes to
+`min_utilisation_0.75/`.
+
 See docs/user_guide/running_simulations_locally.md for more on running simulations.
 (On Windows, if data preparation fails with a UnicodeEncodeError from a `console.print`
 call, set `PYTHONUTF8=1` before running — see plan notes; this is an unrelated
@@ -214,6 +222,9 @@ UPSTREAM_COST_COLUMNS = {
     "UPSTREAM_SECOUT": "unit_secondary_output_costs",
 }
 UPSTREAM_TOTAL_COLUMN = "UPSTREAM_total"
+# Per-tonne columns that are an annual amount divided by production; rescaled by --utilisation.
+FIXED_COST_COLUMNS = ("unit_fopex", "unit_debt_repayment")
+IMPUTED_FROM_COLUMN = "cost_imputed_from"
 MODEL_COST_COLUMN = "unit_production_cost_model"
 
 
@@ -545,6 +556,82 @@ def compute_upstream_fixed_costs_per_tonne(
     return result
 
 
+def rescale_fixed_costs_to_utilisation(
+    df: pd.DataFrame, year: int, utilisation: float, floor_only: bool = False
+) -> pd.DataFrame:
+    """Copy of `df` where, for producing furnace groups in `year`, FIXED_COST_COLUMNS are
+    re-expressed per tonne at a hypothetical fixed `utilisation` instead of the actual one.
+
+    The model sets unit_fopex = tech_unit_fopex / utilisation and unit_debt_repayment =
+    debt_repayment_for_current_year / (utilisation * capacity) (FurnaceGroup.unit_fopex /
+    unit_current_debt_repayment), i.e. annual amount / production. So the value at a fixed
+    utilisation u* is value * (production / capacity) / u*. The annual amounts are unchanged;
+    only the tonnage they are spread over changes. unit_production_cost is shifted by the
+    same delta. Everything else (VOPEX, by-product credits, carbon, the trade flows used for
+    upstream attribution) stays as simulated -- this is not a re-run of the model.
+
+    With `floor_only`, `utilisation` is a minimum: furnace groups below it are moved up to it,
+    those at or above it keep their simulated utilisation (u* = max(actual, utilisation)).
+
+    Call before compute_upstream_fixed_costs_per_tonne so suppliers' fixed costs are rescaled
+    too. Idle furnace groups (production <= 0) are left unchanged here; see
+    impute_idle_furnace_groups.
+    """
+    if not 0 < utilisation <= 1:
+        raise ValueError(f"utilisation must be in (0, 1], got {utilisation}")
+    out = df.copy()
+    rows = (out["year"] == year) & (out["production"] > 0) & (out["capacity"] > 0)
+    actual = out.loc[rows, "production"] / out.loc[rows, "capacity"]
+    factor = actual / (actual.clip(lower=utilisation) if floor_only else utilisation)
+    for col in FIXED_COST_COLUMNS:
+        new_values = out.loc[rows, col] * factor
+        out.loc[rows, "unit_production_cost"] += new_values - out.loc[rows, col]
+        out.loc[rows, col] = new_values
+    return out
+
+
+def impute_idle_furnace_groups(df: pd.DataFrame, year: int, utilisation: float) -> pd.DataFrame:
+    """Copy of `df` where idle furnace groups in `year` (production <= 0, capacity > 0) get a
+    unit_production_cost as if they ran at `utilisation`, so they appear on the curves.
+
+    Idle groups have no bill of materials in the output (no VOPEX, feedstock or upstream
+    supplier), so their non-fixed cost is ASSUMED, not simulated: the capacity-weighted mean of
+    (unit_production_cost - unit_fopex - unit_debt_repayment) over producing furnace groups of
+    the same technology -- first at the same plant_id, else same iso3, else same region, else
+    global. This includes the peers' upstream ironmaking costs, so call it after
+    apply_upstream_fixed_costs. Their own fixed costs come from the output: for an idle group
+    unit_fopex and unit_debt_repayment are per tonne of capacity, so they are divided by
+    `utilisation`. The level the peers came from is written to IMPUTED_FROM_COLUMN
+    ("simulated" for every other group).
+    """
+    out = df.copy()
+    if IMPUTED_FROM_COLUMN not in out.columns:
+        out[IMPUTED_FROM_COLUMN] = "simulated"
+    in_year = out["year"] == year
+    groups = out[in_year].groupby("furnace_group_id").first()
+    idle = groups[(groups["capacity"] > 0) & ~(groups["production"] > 0)]
+    if idle.empty:
+        return out
+    peers = groups[(groups["production"] > 0) & (groups["unit_production_cost"] > 0)].copy()
+    peers["non_fixed"] = peers["unit_production_cost"] - peers[list(FIXED_COST_COLUMNS)].sum(axis=1)
+
+    for fg_id, fg in idle.iterrows():
+        same_tech = peers[peers["technology"] == fg["technology"]]
+        for level in ("plant_id", "iso3", "region", None):
+            match = same_tech if level is None else same_tech[same_tech[level] == fg[level]]
+            if not match.empty:
+                break
+        if match.empty:
+            continue  # no producing furnace group of this technology anywhere: stays off the curve
+        non_fixed = (match["non_fixed"] * match["capacity"]).sum() / match["capacity"].sum()
+        rows = in_year & (out["furnace_group_id"] == fg_id)
+        for col in FIXED_COST_COLUMNS:
+            out.loc[rows, col] = fg[col] / utilisation
+        out.loc[rows, "unit_production_cost"] = non_fixed + out.loc[rows, list(FIXED_COST_COLUMNS)].sum(axis=1)
+        out.loc[rows, IMPUTED_FROM_COLUMN] = f"{level or 'global'} mean of {len(match)} producing {fg['technology']}"
+    return out
+
+
 def apply_upstream_fixed_costs(df: pd.DataFrame, upstream: pd.DataFrame, year: int) -> pd.DataFrame:
     """Copy of `df` where, for rows of `year`, UPSTREAM_TOTAL_COLUMN is added to
     unit_production_cost (the original is kept as MODEL_COST_COLUMN) and the UPSTREAM_*
@@ -599,7 +686,9 @@ def build_furnace_group_enrichment(
     # Scalars: identical across every row of a furnace group (postprocessing does a
     # one-to-many merge of furnace-group-level fields onto per-feedstock rows), so
     # groupby().first() picks the (first non-null) constant value per furnace group.
-    identifier_columns = [c for c in ["iso3", "plant_id", "plant_group_id", "technology"] if c in year_df.columns]
+    identifier_columns = [
+        c for c in ["iso3", "plant_id", "plant_group_id", "technology", IMPUTED_FROM_COLUMN] if c in year_df.columns
+    ]
     top_level_source_columns = [c for c in TOP_LEVEL_COST_COLUMNS.values() if c in year_df.columns]
     emissions_source_columns = [c for c in EMISSIONS_PER_TONNE_COLUMNS.values() if c in year_df.columns]
     production_column = ["production"] if "production" in year_df.columns else []
@@ -760,6 +849,8 @@ def main(
     output_dir: str | None = None,
     mapping_csv_path: str | None = str(DEFAULT_MAPPING_CSV),
     years: list[int] | None = None,
+    utilisation: float | None = None,
+    min_utilisation: float | None = None,
 ) -> None:
     """`output_dir` defaults to the post-processed CSV's own directory, so
     `cost_curves/` lands as a sibling of `post_processed_<timestamp>.csv` inside
@@ -768,10 +859,25 @@ def main(
     `output_dir` to redirect elsewhere.
 
     `years` defaults to the run's last year only.
+
+    `utilisation`: if given, fixed costs (FOPEX, debt repayment -- own and upstream) are
+    spread over that fixed utilisation instead of the simulated one (see
+    rescale_fixed_costs_to_utilisation), and the default output_dir becomes
+    `fixed_utilisation_<u>/` next to the CSV so the as-simulated curves are not overwritten.
+
+    `min_utilisation`: like `utilisation`, but only furnace groups below it are moved up to it;
+    idle furnace groups are added at it with assumed non-fixed costs (impute_idle_furnace_groups).
+    Default output_dir: `min_utilisation_<u>/`.
     """
+    if utilisation is not None and min_utilisation is not None:
+        raise ValueError("Pass either utilisation or min_utilisation, not both")
     output_df = pd.read_csv(csv_path)
     if output_dir is None:
         output_dir = str(Path(csv_path).resolve().parent)
+        if utilisation is not None:
+            output_dir = str(Path(output_dir) / f"fixed_utilisation_{utilisation:g}")
+        elif min_utilisation is not None:
+            output_dir = str(Path(output_dir) / f"min_utilisation_{min_utilisation:g}")
     plot_paths = PlotPaths(plots_dir=Path(output_dir))
     plotter = SteelPlotter(config=PlotConfig(), plot_paths=plot_paths)
 
@@ -799,23 +905,30 @@ def main(
         # Missing/unreadable file -> graceful degradation: CO2 columns omitted and
         # steel costs left at the model's own (non-integrated) values.
         feedstock_co2_per_t: pd.Series | None = None
-        year_df = output_df
+        base_df = output_df
+        if utilisation is not None:
+            base_df = rescale_fixed_costs_to_utilisation(output_df, year, utilisation)
+        elif min_utilisation is not None:
+            base_df = rescale_fixed_costs_to_utilisation(output_df, year, min_utilisation, floor_only=True)
+        year_df = base_df
         tm_path = Path(csv_path).resolve().parent / "TM" / f"steel_trade_allocations_{year}.csv"
         if tm_path.is_file():
             try:
                 tm_df = pd.read_csv(tm_path)
                 feedstock_co2_per_t = compute_feedstock_co2_per_tonne(output_df, tm_df, year)
-                upstream = compute_upstream_fixed_costs_per_tonne(output_df, tm_df, year)
-                year_df = apply_upstream_fixed_costs(output_df, upstream, year)
+                upstream = compute_upstream_fixed_costs_per_tonne(base_df, tm_df, year)
+                year_df = apply_upstream_fixed_costs(base_df, upstream, year)
             except Exception as exc:
                 print(f"Could not use TM allocations from {tm_path}: {exc}")
                 feedstock_co2_per_t = None
-                year_df = output_df
+                year_df = base_df
         else:
             print(
                 f"No TM allocations file at {tm_path}; CO2_feedstock_per_t/CO2_total_per_t omitted and "
                 "upstream ironmaking FOPEX/debt/credits NOT added to steel costs."
             )
+        if min_utilisation is not None:
+            year_df = impute_idle_furnace_groups(year_df, year, min_utilisation)
 
         for product_type in ("steel", "iron"):
             for label, build_subset in subsets.items():
@@ -839,6 +952,16 @@ def main(
 if __name__ == "__main__":
     cli_args = sys.argv[1:]
     cli_years: list[int] | None = None
+    cli_utilisation: float | None = None
+    cli_min_utilisation: float | None = None
+    if "--min-utilisation" in cli_args:
+        idx = cli_args.index("--min-utilisation")
+        cli_min_utilisation = float(cli_args[idx + 1])
+        cli_args = cli_args[:idx] + cli_args[idx + 2 :]
+    if "--utilisation" in cli_args:
+        idx = cli_args.index("--utilisation")
+        cli_utilisation = float(cli_args[idx + 1])
+        cli_args = cli_args[:idx] + cli_args[idx + 2 :]
     if "--years" in cli_args:
         idx = cli_args.index("--years")
         cli_years = [int(y) for y in cli_args[idx + 1 :]]
@@ -846,9 +969,11 @@ if __name__ == "__main__":
     if not cli_args:
         print(
             "Usage: python plot_subset_cost_curves.py <post_processed_csv_path> [output_dir] "
-            "[region_mapping_csv_path] [--years 2026 2027 ...]\n"
+            "[region_mapping_csv_path] [--utilisation 0.75 | --min-utilisation 0.75] [--years 2026 2027 ...]\n"
             "  output_dir defaults to the CSV's own directory (cost_curves/ saved next to it).\n"
-            "  --years defaults to the run's last year."
+            "  --years defaults to the run's last year.\n"
+            "  --utilisation spreads FOPEX/debt over a fixed utilisation (output in fixed_utilisation_<u>/).\n"
+            "  --min-utilisation raises lower utilisation (and idle plants) to it (output in min_utilisation_<u>/)."
         )
         sys.exit(1)
     main(
@@ -856,4 +981,6 @@ if __name__ == "__main__":
         cli_args[1] if len(cli_args) > 1 and cli_args[1] else None,
         cli_args[2] if len(cli_args) > 2 else str(DEFAULT_MAPPING_CSV),
         years=cli_years,
+        utilisation=cli_utilisation,
+        min_utilisation=cli_min_utilisation,
     )
