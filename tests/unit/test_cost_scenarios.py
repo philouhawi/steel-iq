@@ -246,3 +246,27 @@ def test_select_iron_ore_production_cost_returns_none_for_empty_source():
     result = select_iron_ore_production_cost({}, {}, use_iron_ore_premiums=True, multiplier=1.10)
 
     assert result is None
+
+
+def test_config_with_cost_scenario_writes_as_json_and_stays_out_of_viewer_settings():
+    """simulation_config.json must hold the full scenario; the viewer's settings comparison leaves it out."""
+    import json
+
+    from steelo.adapters.repositories.in_memory_repository import InMemoryRepository
+    from steelo.simulation import SimulationConfig, config_as_json_dict
+    from steelo.viewer import catalogue
+
+    config = SimulationConfig.for_testing(InMemoryRepository())
+    config.cost_scenario = CostScenario(
+        name="coal_up10", input_cost_multipliers={"coal": 1.1}, carbon_price_multiplier=0.0
+    )
+
+    written = json.loads(json.dumps(config_as_json_dict(config)))
+
+    assert written["cost_scenario"] == {
+        "name": "coal_up10",
+        "input_cost_multipliers": {"coal": 1.1},
+        "iron_ore_cost_multiplier": 1.0,
+        "carbon_price_multiplier": 0.0,
+    }
+    assert not any(key.startswith("cost_scenario") for key in catalogue.flatten_settings(written))
